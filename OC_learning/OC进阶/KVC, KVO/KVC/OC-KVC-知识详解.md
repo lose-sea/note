@@ -4,21 +4,7 @@
 >
 > 核心主线：**以字符串标识为入口 → 运行时动态匹配访问器与内存变量 → 自动抹平对象与标量鸿沟 → 集合抽象与观察者联动**
 
----
-
-## 目录
-
-- [第 0 章 KVC 核心心智模型](#第-0-章-kvc-核心心智模型)
-- [第 1 章 KVC 基础 API 与常规使用](#第-1-章-kvc-基础-api-与常规使用)
-- [第 2 章 Setter 底层查找流程剖析](#第-2-章-setter-底层查找流程剖析)
-- [第 3 章 Getter 底层查找流程剖析](#第-3-章-getter-底层查找流程剖析)
-- [第 4 章 标量装箱与拆箱机制（Autoboxing）](#第-4-章-标量装箱与拆箱机制autoboxing)
-- [第 5 章 集合操作符全解（Collection Operators）](#第-5-章-集合操作符全解collection-operators)
-- [第 6 章 集合代理对象与 KVO 桥接](#第-6-章-集合代理对象与-kvo-桥接)
-- [第 7 章 KVC 属性验证机制（Validation）](#第-7-章-kvc-属性验证机制validation)
-- [第 8 章 常见工程实践与防御性重写](#第-8-章-常见工程实践与防御性重写)
-- [第 9 章 性能深度分析与底层开销](#第-9-章-性能深度分析与底层开销)
-- [第 10 章 易错陷阱与深度面试题全解](#第-10-章-易错陷阱与深度面试题全解)
+[toc]
 
 ---
 
@@ -108,6 +94,7 @@ NSDictionary *dict = [p dictionaryWithValuesForKeys:@[@"name", @"age"]];
 *如果某个属性值为 `nil`，KVC 会将其转为 `[NSNull null]` 填充进返回的字典中，避免字典无法存 `nil` 的问题。*
 
 ### 1.2.2 `setValuesForKeysWithDictionary:`
+
 根据字典中的键值对，依次调用 `setValue:forKey:` 给对象赋值：
 
 ```objc
@@ -270,6 +257,41 @@ struct MyCustomPoint {
 
 // 即使是自定义结构体，只要遵循 @encode 编码，KVC 也能自动将其转为 NSValue
 ```
+
+#### 结构体遵循 @encode 编码
+
+
+
+```objc
+#import <Foundation/Foundation.h>
+
+typedef struct {
+    float x;
+    float y;
+} MyCustomPoint;
+
+int main(int argc, const char * argv[]) {
+    @autoreleasepool {
+        // 1. 获取结构体的类型编码字符串（const char *）
+        const char *type = @encode(MyCustomPoint);
+        NSLog(@"encoding: %s", type); // 输出类似：{?=ff}
+
+        // 2. 用 NSValue 包装结构体
+        MyCustomPoint pt = {10.5f, 20.5f};
+        NSValue *val = [NSValue valueWithBytes:&pt objCType:type];
+
+        // 3. 从 NSValue 中还原结构体
+        MyCustomPoint restored = {0};
+        [val getValue:&restored];
+        NSLog(@"restored: %.1f, %.1f", restored.x, restored.y);
+    }
+    return 0;
+}
+```
+
+
+
+
 
 ## 4.2 自动拆箱（Unboxing）—— 赋值阶段
 
