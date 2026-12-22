@@ -188,7 +188,7 @@ for key, value in d.items():
 
 
 
-```
+```python
 # 合并另一个字典
 d1 = {'a': 1, 'b': 2}
 d2 = {'b': 3, 'c': 4}
