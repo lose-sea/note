@@ -1,380 +1,393 @@
 # Docker Compose Profiles 实战：按需拉起调试与监控组件栈
 
-> 一个 `docker-compose.yml` 里塞了二十多个服务，新人本地启动眼睁睁看着电脑内存飙到 14 GB。
-> 更崩溃的是，测试环境不小心把 `mailpit`、`redis-insight` 和 `grafana` 一起拉了起来，安全扫描直接亮红灯。
-> 这篇文章分享我用 Compose Profiles 拆分核心服务、调试工具与监控栈的实战方案，以及踩过的依赖激活暗坑。
+`docker compose --profile monitor up -d` 和 `docker compose up -d grafana` 都能启动 Grafana，但前者按组选择服务，后者只指定一个目标。即使两条命令最后创建了相同的容器，选择过程也不相同。
 
-## 一、Profiles 解决的真实配置痛点
+区别可以通过一个独立的邮件捕获服务来验证。假设 Mailpit 和指标导出器都属于调试组，按组启动会同时选中两者；单独启动 Mailpit 时，Compose 不会因为组名相同就启动导出器。
 
-### 1.1 单文件堆叠的维护痛点
+判断一次启动的范围，需要分别回答三个问题：配置中有哪些可用服务，命令选中了哪些目标，当前项目里已经有哪些容器。三者分别对应配置解析、依赖展开和运行状态检查。
 
-很多项目一开始只有三四个核心服务，配置干净清爽。随着需求增加，调试面板、日志采集、假邮件服务、链路追踪、压测工具陆续被塞进同一个 Compose 文件。
+## 一、按功能划分默认服务与可选组件
 
-久而久之，启动一次本地环境要等两分钟，全量拉起既浪费内存又干扰排查；如果拆成多个 Compose 文件，又不可避免地出现基础网络与公共配置重复定义的问题。
+### 默认集合的划分依据
 
-更隐蔽的是，只要某个运维脚本执行了不带过滤条件的 `docker compose up -d`，所有调试组件都会跟着上线，带来端口暴露和凭据泄漏风险。
+示例以本地 Redis 为基础服务。默认任务是读写缓存，验证标准是能够写入一个带过期时间的键，并在过期前读回相同的值。邮件捕获、指标导出和图表展示均不参与这条数据路径。
 
-我曾经接手过一个小型项目，Compose 文件接近五百行，里面有域名模拟网关、消息队列控制台、对象存储面板和两套日志系统，注释比配置还乱，没人敢删任何一段。
+调试任务有两类：检查应用发出的测试邮件，以及查看缓存连接数等运行指标。前者需要 Mailpit，后者需要 Redis 指标导出器。两者都归入 `debug`，但没有相互依赖的理由。
 
-每次排查一个简单接口报错，第一件事不是看日志，而是等十二个容器全部健康检查通过，光启动时间就够泡一杯咖啡，团队渐渐养成了能不重启就不重启的坏习惯。
+监控任务需要持续抓取指标并展示时间序列。Prometheus 负责采集和查询，Grafana 负责展示。导出器同时属于 `debug` 和 `monitor`，两个组启用时共用同一个服务定义。
 
-Profiles 之后，核心栈启动时间从两分多钟降到二十五秒，日常只保留数据库、缓存和必要业务进程，需要排障时再按需追加调试组件，心理负担和机器负担都明显下降。
+| 服务名 | 所属分组 | 直接依赖 | 可单独验证的结果 |
+| --- | --- | --- | --- |
+| `redis` | 默认 | 无 | 缓存键可读写 |
+| `mailpit` | `debug` | 无 | 测试邮件进入收件箱 |
+| `exporter` | `debug`、`monitor` | `redis` | 指标端点报告缓存连接状态 |
+| `prometheus` | `monitor` | `exporter` | 查询返回采集目标的状态 |
+| `grafana` | `monitor` | `prometheus` | 数据源查询返回时间序列 |
 
-### 1.2 按场景拆分组件职责
-
-Compose Profiles 的价值，是让同一个 Compose 文件在不同运行阶段表现出不同的服务集合，而不是靠复制粘贴维护多份清单。
-
-核心思路是把服务分成四层：基础依赖层、业务调试层、可观测层和测试辅助层，只有基础依赖层保持默认启动，其余全部挂到明确的 profile 名下。
-
-命名上我坚持使用短小、无歧义的英文单词，比如 `debug`、`monitor`、`test`、`inspect`，并在项目 README 顶部列出每个 profile 的用途和占用端口。
-
-profile 名称如果带编号或写成中英混拼，新人很容易拼错；一旦拼错且没有对应服务，Compose 会给出容易忽略的提示，最后浪费大量时间排查为什么某个面板没启动。
+图中的箭头从依赖方指向被依赖方，表示示例中声明的启动约束，而非指标数据的传输方向。Mailpit 没有连线，因此可以用于区分按组启动和按名称启动。
 
 ```mermaid
 flowchart LR
-    subgraph Core[默认启动核心栈]
-        A[postgres] --- B[redis]
-        A --- C[api-server]
-        B --- C
-        C --- D[worker]
+    subgraph D["仅 debug"]
+        M["mailpit"]
     end
-    subgraph Debug[profile: debug]
-        E[mailpit] --- C
-        F[swagger-ui] --- C
+    subgraph O["仅 monitor"]
+        G["grafana"] --> P["prometheus"]
     end
-    subgraph Monitor[profile: monitor]
-        G[prometheus] --- C
-        H[grafana] --- G
-        I[loki] --- G
+    subgraph S["debug 或 monitor"]
+        E["exporter"]
     end
-    subgraph Test[profile: test]
-        J[mock-pay] --- C
-        K[toxiproxy] --- B
+    subgraph C["默认可用"]
+        R["redis"]
     end
+    P --> E
+    E -->|service_healthy| R
 ```
 
-## 二、profile 语法与隐式激活规则
+### 分组与依赖的区别
 
-### 2.1 基础服务无条件启动
+分组回答的是服务在哪些场合可用。服务没有声明 `profiles` 时，不受分组过滤；声明多个名称时，只要其中一个名称处于激活状态，服务就符合筛选条件。
 
-没有声明 `profiles` 的服务，只要没有其他服务依赖配置冲突，就会在任意 `docker compose up` 中被拉起，它们是所有环境共享的最小公共集。
+依赖回答的是启动某个目标还需要哪些服务。示例让 Grafana 依赖 Prometheus，是为了按名称启动面板时也能启动查询服务，并非 Grafana 进程本身必须连接 Prometheus 才能运行。
 
-这类服务我只放数据库、缓存、消息队列和业务进程本身，凡是“人看、人调、人排障”的组件，一律不进默认集。
+如果监控对象是远端缓存，导出器可以直接配置远端地址，不必依赖本地 Redis。此时按名称启动 Grafana 将不再沿依赖链启动本地缓存，但按组启动仍会选中未分组的 Redis。
 
-对核心服务也要保持克制，不要觉得“顺手”就把日志采集器塞进默认依赖。默认集合越小，任何开发环境、CI 环境和生产裁剪路径之间的差异就越少，升级和排错成本也越低。
+这一区别也适用于业务进程。若发送邮件是可关闭的功能，核心服务可以在默认模式下禁用发送。若业务必须连接邮件服务器才能启动，默认配置就需要提供可用的服务器，不能仅删除依赖声明。
 
-如果某个基础服务只在特定集成测试里使用，比如对象存储模拟器，同样建议给它单独的 `storage` 或 `test` profile，不要因为它“长得像基础设施”就无条件放进默认栈。
+## 二、构造可独立验证的本地配置
 
-### 2.2 依赖服务的激活规则
+### 缓存与调试服务
 
-一旦某个服务声明了 `profiles: [monitor]`，它就不会在默认情况下启动；如果另一个服务通过 `depends_on` 引用了它，情况会变得更微妙。
+以下示例使用支持内联 `configs.content` 的 Docker Compose v2.23.1 或更新版本，采用 Linux 容器。三段 YAML 按顺序组成一份 `compose.yaml`，第二段继续写在第一段的 `services` 映射下。
 
-Compose 在解析依赖时，会把被依赖服务的 profile 一并纳入判断范围。如果当前激活的 profile 与该服务不匹配，启动命令不会默默跳过，而是直接报服务未定义或依赖不可用。
-
-这既是安全护栏也是新手困惑点：调试服务通常只被业务服务单向依赖，绝不能让生产服务反向依赖调试组件。
-
-我见过最典型的踩坑是，开发同学把 `depends_on` 写成 API 依赖 mock 支付网关，以便本地演示回调；结果上线时没启用对应 profile，整条启动链路直接卡在依赖解析阶段。
-
-正确的建模方式是把可替换的外部依赖当作网络配置，而不是硬编码依赖。本地用环境变量指向模拟服务，测试环境指向测试桩，生产环境指向真实网关。
-
-### 2.3 多 profile 并列匹配
-
-一个服务可以同时挂多个 profile，例如把日志采集组件同时放入 `debug` 和 `monitor`，语义是“满足任意一个激活就能启动”，而不是要求全部满足。
-
-需要注意的是，命令行传入 `--profile` 可以多次叠加，环境变量 `COMPOSE_PROFILES` 也支持逗号分隔多个值，两者同时存在时会合并生效。
-
-这种合并行为在本地很方便，但也意味着如果你在终端里 `export` 了 `COMPOSE_PROFILES=monitor`，后续所有命令都会悄悄带上监控栈，包括看似只启动单个服务的操作。
-
-因此我习惯在本地只把 `COMPOSE_PROFILES` 放进不影响全局的 `.env.local`，或者干脆不用环境变量，由 Makefile 显式传参，确保每次启动的服务集合看得见、可审计。
-
-| 激活方式 | 示例写法 | 适用场景 | 注意事项 |
-| --- | --- | --- | --- |
-| CLI 单次参数 | `--profile debug` | 本地临时调试 | 每次命令都要带，容易漏 |
-| 多 profile 叠加 | `--profile debug --profile monitor` | 联调全链路观测 | 资源占用明显上升 |
-| 环境变量 | `COMPOSE_PROFILES=debug,monitor` | CI 与 Makefile 封装 | 需防止误带入生产 |
-| 省略 profile 服务 | 未写 `profiles` 字段 | 核心业务依赖 | 永远随默认栈启动 |
-| 空值激活全部 | `--profile "*"` | 仅限本地镜像构建或全量验证 | 绝对禁止用于线上部署 |
+实验假设当前目录没有额外的覆盖文件，项目名未被其他实验占用，宿主机示例端口空闲。命令使用 Bash 语法，默认环境及自动加载的 `.env` 均未指定活动分组。
 
 ```yaml
-name: shop-stack
 services:
-  postgres:
-    image: postgres:16-alpine
   redis:
-    image: redis:7-alpine
-  api-server:
-    build: .
-    environment:
-      DB_URL: postgres://app:app@postgres:5432/shop
-    depends_on:
-      postgres: {condition: service_healthy}
-      redis: {condition: service_healthy}
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
   mailpit:
-    image: axllent/mailpit
-    profiles: ["debug"]
-    ports: ["8025:8025", "1025:1025"]
-  prometheus:
-    image: prom/prometheus
-    profiles: ["monitor"]
-    volumes: ["./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-  grafana:
-    image: grafana/grafana
-    profiles: ["monitor"]
-    depends_on: [prometheus]
-    ports: ["3000:3000"]
+    image: axllent/mailpit:v1.21.8
+    profiles: [debug]
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+  exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    profiles: [debug, monitor]
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9121:9121"
 ```
 
-## 三、开发调试与监控栈分层设计
+Redis 没有发布宿主机端口。导出器通过项目默认网络解析服务名 `redis`，连接容器内的 6379 端口。宿主机上的缓存检查则通过 `docker compose exec` 在运行中的容器内完成。
 
-### 3.1 调试类组件分层设计
+Mailpit 发布两个不同协议的端口。1025 接收 SMTP 邮件，8025 提供网页界面。宿主机进程可连接 `127.0.0.1:1025`；同一网络内的应用容器应连接 `mailpit:1025`。
 
-本地开发最常用的是 `debug` profile，里面放邮件捕获、接口文档、缓存可视化工具和数据库管理面板，它们不影响业务主链路，但能显著缩短定位问题的时间。
+如果邮件全部来自项目网络，删除第一段中的 1025 端口映射不会阻断容器之间的投递。相反，删除 8025 映射后，即便收件正常，宿主机也不能再通过原来的本地地址查看收件箱。
 
-对于只需要偶尔打开的组件，比如 Redis 可视化工具或数据库客户端，我会再拆一个 `inspect` profile，避免每次调试都把全部工具拉起来抢内存和端口。
+### 采集与展示服务
 
-调试服务的配置建议尽量通过环境变量控制端口和凭据，不要在 Compose 文件里写死管理员账号，否则镜像一旦被误推到公共环境就容易造成泄露。
+第二段在同一层级追加两个服务。Prometheus 从只读配置中读取抓取目标，Grafana 通过预配置的数据源访问查询接口。端口映射只供宿主机检查，不参与容器间的地址解析。
 
-另外，本地调试组件通常不需要持久化卷，容器删除后数据丢失反而能避免残留脏状态影响下次排查，这比追求“保留现场”更重要。
+```yaml
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [monitor]
+    depends_on: [exporter]
+    configs:
+      - source: scrape
+        target: /etc/prometheus/prometheus.yml
+    ports:
+      - "127.0.0.1:9090:9090"
+  grafana:
+    image: grafana/grafana:11.3.1
+    profiles: [monitor]
+    depends_on: [prometheus]
+    configs:
+      - source: datasource
+        target: /etc/grafana/provisioning/datasources/redis.yaml
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-3000}:3000"
+```
+
+第三段回到顶层，`configs` 与 `services` 左侧对齐。两个竖线表示保留换行的 YAML 字符串，字符串内部的缩进属于对应程序的配置，而非 Compose 服务字段。
+
+```yaml
+configs:
+  scrape:
+    content: |
+      global:
+        scrape_interval: 15s
+        scrape_timeout: 5s
+      scrape_configs:
+        - job_name: cache
+          static_configs:
+            - targets: ["exporter:9121"]
+  datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: CacheMetrics
+          type: prometheus
+          access: proxy
+          url: http://prometheus:9090
+          isDefault: true
+```
+
+这里有两次独立的解析。Compose 校验配置对象是否存在、挂载位置是否有效；Prometheus 和 Grafana 在启动时分别解释文件内容。写错采集任务字段不一定导致 `docker compose config` 失败。
+
+数据源名称是 `CacheMetrics`，采集任务名称是 `cache`。前者用于在 Grafana 中选择查询后端，后者进入指标的 `job` 标签。用数据源名称过滤任务标签将得到空结果。
+
+配置只创建数据源，不创建仪表盘。验证时可直接进入 Grafana 的探索视图选择该数据源执行查询，不需要导入模板，也不依赖特定仪表盘中的变量定义。
+
+镜像标签用于明确示例的版本范围，不代表当前安全基线。实验仅适合隔离的本地环境。长期使用前需评估镜像更新、管理账号认证和数据保存策略，不能把默认登录设置直接用于共享环境。
+
+## 三、推导不同启动命令的服务范围
+
+### 按组筛选服务
+
+不带服务名的 `up` 以当前配置中所有启用的服务为目标。设默认集合为 `{redis}`，调试组为 `{mailpit, exporter}`，监控组为 `{exporter, prometheus, grafana}`，按组启动取这些集合的并集。
+
+因此只启用调试组时有三个服务，只启用监控组时有四个。两个组同时启用时，服务数为 `1 + 2 + 3 - 1 = 5`，最后减去的是重复出现的导出器。该计算假设每个服务只有一个副本。
 
 ```bash
-# 只起核心依赖与业务服务
-docker compose up -d
-
-# 追加调试与邮件捕获组件
-docker compose --profile debug up -d
-
-# 只临时拉起数据库管理面板，用完即停
-docker compose --profile inspect up -d adminer
-docker compose --profile inspect rm -sf adminer
+docker compose version
+docker compose config --profiles
+docker compose config --services
+docker compose --profile debug config --services
+docker compose --profile monitor config --services
+docker compose --profile debug --profile monitor config --services
+COMPOSE_PROFILES=debug,monitor docker compose config --services
+docker compose --profile "*" config --services
 ```
 
-### 3.2 监控与压测组件隔离
+`config --profiles` 用于列举配置中声明的分组，不能证明这些分组已经启用。`config --services` 用于查看当前解析结果中的服务名，比较时应按集合而非输出顺序判断。
 
-`monitor` profile 放 Prometheus、Grafana、Loki 与告警模拟器，建议单独指定端口段并绑定到 `127.0.0.1`，防止本地网段内其他人扫到测试数据。
+命令行的多个分组分别使用 `--profile` 传入；环境变量 `COMPOSE_PROFILES` 使用逗号分隔。显式命令行选项优先于对应的环境变量，不应依赖两处列表自动合并。
 
-在多人共享的测试机上，我会明确规定 `monitor` 默认不随核心栈启动，只有值班复现问题或压测观察时临时开启，并在结束后用 `down --remove-orphans` 清理干净。
+Bash 中写在命令前的变量赋值仅对该次调用生效。通过 `export` 设置的变量则会影响后续子进程。清除终端变量后，若默认集合仍含调试组件，还需要检查 Compose 读取的环境文件。
 
-监控栈自身也会产生大量磁盘写入，如果长期挂在笔记本上忘记关闭，几天时间就能吃掉数 GB 空间，所以为卷设置容量上限或使用临时目录很有必要。
+带引号的星号表示启用全部分组，引号用于阻止命令解释器把星号展开成文件名。当前配置中全选与显式选择两个组等价；若增加压测组，前者会包含压测服务，后者不会。
 
-压测类组件单独归入 `loadtest` profile，因为 k6 或 Locust 一旦误运行会打满数据库连接，放在独立 profile 可以避免和日常联调互相干扰。
+### 按名称限定目标
 
-| 组件类别 | 归属 profile | 典型服务 | 资源占用参考 | 是否绑定本地端口 |
-| --- | --- | --- | --- | --- |
-| 核心数据依赖 | 无（默认） | PostgreSQL、Redis | 约 500 MB～1.5 GB | 是 |
-| 业务与后台进程 | 无（默认） | API、Worker | 约 400 MB～1 GB | 是 |
-| 调试辅助工具 | `debug` | Mailpit、Mock 网关 | 约 100 MB～300 MB | 是 |
-| 可视化管理面板 | `inspect` | Adminer、RedisInsight | 约 150 MB～350 MB | 是（仅本机） |
-| 可观测监控栈 | `monitor` | Prometheus、Grafana、Loki | 约 800 MB～2 GB | 是（仅本机） |
-| 压力与故障注入 | `loadtest` | k6、Toxiproxy | 按并发动态增长 | 否 |
+显式指定带分组的服务名时，即使没有传入相应的分组选项，Compose 也能直接选中该目标。通常还会启动目标所需的依赖，但不会自动把同组的其他服务全部作为启动目标。
 
-## 四、依赖冲突与隐含启动陷阱
+下表假定每条命令都从空项目开始，省略公共前缀 `docker compose`。表中的服务是预期启动范围，不包括此前已存在的容器，也不表示服务一定能通过健康检查。
 
-### 4.1 depends_on 隐式拉起
+| 命令后缀 | 预期启动服务 | 选择原因 |
+| --- | --- | --- |
+| `up -d` | `redis` | 仅默认集合 |
+| `--profile debug up -d` | `redis`、`mailpit`、`exporter` | 默认集合与调试组求并集 |
+| `up -d mailpit` | `mailpit` | 单个目标，无依赖 |
+| `--profile debug up -d exporter` | `exporter`、`redis` | 目标已限定，邮件服务不参与 |
+| `up -d prometheus` | `prometheus`、`exporter`、`redis` | 沿依赖方向展开，不包含上游面板 |
+| `up -d grafana` | `grafana`、`prometheus`、`exporter`、`redis` | 递归展开整条监控依赖链 |
 
-一个很隐蔽的现象是：基础服务通过 `depends_on` 依赖某个调试代理，比如让 API 依赖 Toxiproxy，结果即使没有启用 `loadtest`，Compose 仍会报错或尝试把代理拉起来。
+单独启动 Mailpit 是验证默认服务语义的最小反例。Redis 虽然始终符合分组筛选条件，却既不是指定目标，也不是邮件服务的依赖，所以不会因这条命令而启动。
 
-解决办法是把依赖方向反过来：正常业务直接连接真实 Redis 地址，调试时通过环境变量覆盖地址，或者使用共享的网络别名，而不是把调试组件写进核心服务的硬依赖。
+`--no-deps` 可以让指定目标的启动操作不再带起依赖。它不会替换连接地址，也不会创建缺少的数据库。在空项目中仅启动导出器，即使指标端口可访问，也不能据此断定缓存连接正常。
 
-如果确实需要按场景切换端点，可以在 override 文件里为特定 profile 注入环境变量，保持基础 Compose 文件零调试痕迹。
+### 必需依赖的闭合条件
 
-排查这类问题时，最快的办法不是凭印象猜，而是执行一次 `docker compose --profile debug config --services`，把 Compose 最终解析出的服务清单打印出来核对。
+假设把导出器改成只属于 `debug`，同时保留 Prometheus 对导出器的必需依赖。只激活 `monitor` 时，依赖方可用，被依赖方却被过滤，配置无法满足该依赖。
 
-我也会在代码评审阶段专门检查 `depends_on` 列表，确认每个被依赖服务都在默认集合内，且没有通过命名别名隐蔽地把调试组件拉进主链路。
+这种错误发生在构建服务关系时，与 Redis 初始化耗时无关。全组选项会使两端同时可用，反而掩盖单组配置错误，因此单独验证每个分组比仅验证全量配置更有意义。
 
-### 4.2 端口与网络名冲突
+修复方式取决于依赖目的。若两个场景确实需要同一个导出器，可恢复双分组声明。若监控组应连接远程导出器，则应同时修改抓取地址和本地依赖关系，避免保留无效的启动约束。
 
-多个 profile 各自声明同名网络或固定容器名时，切换启动可能触发 `container name already in use` 或网络重名错误。
+支持 `depends_on.required: false` 的版本允许对缺失的可选依赖发出警告而非按必需依赖处理。该设置适用于缺少辅助服务仍能正常工作的场合，不能使依赖该目标的指标凭空出现。
 
-我的做法是移除所有手写的 `container_name`，统一使用 Compose 项目名加服务名自动生成；端口映射尽量写环境变量默认值，冲突时通过 `.env` 调整。
+## 四、从容器启动验证到业务数据
 
-网络命名同样如此。自定义网络如果写死了跨项目通用的名字，比如 `app-net`，当同一台机器同时跑两个仓库的环境时就可能互相串网甚至互相覆盖。
+### 默认读写与邮件投递
 
-让 Compose 按项目名自动加前缀区分，再通过服务名做容器间通信，既能避免冲突，也方便在 CI 机器上并行运行多个隔离环境而不互相干扰。
+以下命令从默认栈开始，再单独追加邮件服务。缓存写入使用实验专用键并设置六十秒有效期，读回结果应为 `ready`。两次操作若相隔超过有效期，空结果不能作为连接失败的证据。
 
-另外，当多个 profile 都包含同名服务但配置不同，可以用节点合并 override 文件覆盖，不要在两个 profile 下复制两份相同服务定义。
+```bash
+docker compose up -d --wait
+docker compose exec -T redis redis-cli SET profile:probe ready EX 60
+docker compose exec -T redis redis-cli GET profile:probe
+docker compose up -d mailpit
+docker compose --profile "*" ps -a
+python - <<'PY'
+from email.message import EmailMessage
+from smtplib import SMTP
 
-## 五、CI 与生产环境裁剪发布策略
-
-### 5.1 生产裁剪与显式白名单
-
-我从不依赖 `docker compose up` 在生产机器“碰运气”，而是让 CI 显式拼出生产服务列表，并配合禁止 profile 策略。
-
-在 `compose.prod.yaml` 里通常会覆盖掉本地构建配置、只保留精确镜像摘要，同时把日志驱动和重启策略改成生产要求。
-
-生产环境还有一个常见误区，就是把 `restart: always` 和 `deploy` 配置混着写，结果不同版本的 Compose 对同一字段的生效优先级不一致，排查起来很费劲。
-
-我们统一在预发流水线先跑 `config` 校验和镜像摘要比对，确保最终提交给宿主机的配置里不包含 `build` 字段、也不包含任何调试 profile 的端口映射，再执行滚动更新。
-
-```yaml
-# compose.prod.yaml：仅在发布流水线显式指定
-services:
-  api-server:
-    image: registry.example.com/shop/api:${GIT_SHA}
-    ports:
-      - "127.0.0.1:8080:8080"
-    deploy:
-      replicas: 2
-      restart_policy:
-        condition: on-failure
-        max_attempts: 5
-    logging:
-      driver: json-file
-      options:
-        max-size: "50m"
-        max-file: "3"
+msg = EmailMessage()
+msg['From'] = 'sender@example.test'
+msg['To'] = 'inbox@example.test'
+msg['Subject'] = 'profile-probe-01'
+msg.set_content('SMTP delivery probe')
+with SMTP('127.0.0.1', 1025, timeout=5) as client:
+    client.send_message(msg)
+PY
 ```
 
-### 5.2 CI 流水线校验脚本
+投递部分假定宿主机安装了 Python 3 且 Mailpit 已开始监听。若刚启动时连接被拒绝，可先查看邮件服务日志，再单独重试投递部分。重复执行整个片段会同时刷新缓存键的有效期。
 
-为了避免开发者提交的 Compose 文件里有人误把监控服务去掉 profile 或写错名称，我在 CI 加入了一个校验脚本，检查所有非白名单服务必须带 profile。
+本地收件箱地址为 `http://127.0.0.1:8025`。以主题和收件地址定位测试邮件，可以区分本次投递与历史记录。该实验只验证本地 SMTP 接收，不涉及外部域名解析或真实邮箱送达率。
 
-脚本不仅检查 profile 是否存在，还会核对端口绑定地址、镜像标签是否固定，以及是否存在未定义的 profile 名称，尽量把问题拦在合入之前。
+此时项目应包含先前启动的 Redis 和后来追加的 Mailpit。若只查看第二条启动命令的输出，可能看不到未发生变化的缓存容器；这与空项目中单独启动邮件服务的结果并不矛盾。
 
-如果团队同时维护多套 Compose 文件，可以将白名单和强制 profile 列表抽成配置文件，让脚本复用，避免每加一个核心服务就改一次流水线代码。
+### 进程状态与就绪条件
+
+示例中的 Redis 健康检查在容器内执行 `redis-cli ping`，由 Docker 根据命令退出状态判定结果。该探针适用于示例的无认证配置，不验证导出器所在容器的网络路径。
+
+`start_period` 为启动阶段提供宽限时间。宽限期内的失败通常不计入连续失败次数；如果探测已提前成功，后续失败便会开始计数。它不表示容器必须等待十秒才接受首次检查。
+
+`timeout` 限制单次探测时长，`interval` 影响检查间隔，`retries` 定义连续失败阈值。探测本身也消耗时间，因此不能简单把间隔乘以重试次数当成精确的失败时刻。
+
+导出器使用 `service_healthy`，启动时等待缓存通过健康检查。监控链其余部分使用短格式依赖，只要求依赖服务先启动。Prometheus 首次抓取可能早于导出器开始监听，后续周期仍会继续尝试。
+
+健康状态变为 `unhealthy` 不等于进程退出。普通 Compose 环境不会仅因该标记自动重启容器，也不会持续停止依赖方。运行期间的连接恢复仍取决于客户端的重连和超时策略。
+
+### 分层核对监控链路
+
+在前面的项目中启用监控组后，已运行的邮件服务并不会自动停止。以下检查分别读取导出器暴露的原始指标、Prometheus 的就绪状态和即时查询结果，宿主机需具备 `curl`。
+
+```bash
+docker compose --profile monitor up -d --wait
+docker compose --profile "*" ps -a
+curl -fsS http://127.0.0.1:9121/metrics | grep '^redis_up'
+curl -fsS http://127.0.0.1:9090/-/ready
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=up{job="cache"}'
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=redis_up{job="cache"}'
+```
+
+`--wait` 对有健康检查的服务等待健康状态，对没有健康检查的服务通常只等待运行状态。查询前还需要等待 Prometheus 完成至少一次抓取，启动命令退出不表示样本已经写入。
+
+`up` 由 Prometheus 针对抓取目标生成；`redis_up` 由导出器报告，描述导出器与缓存之间的连接情况。两者观测的位置不同，适合结合目标地址、样本时间和错误日志定位故障。
+
+| 查询现象 | 能够确认的事实 | 下一项检查 |
+| --- | --- | --- |
+| `up` 无结果 | 当前查询未匹配到序列 | 任务名称、目标发现和首次采集时间 |
+| `up` 为 0 | 最近一次相应抓取失败 | 目标页中的错误、端口和超时设置 |
+| `up` 为 1，`redis_up` 为 0 | 抓取成功，导出器报告缓存连接失败 | 缓存地址、认证及网络可达性 |
+| 两者均为 1，面板为空 | 采集链路有成功样本 | 数据源、查询标签和面板时间范围 |
+
+即时查询的 JSON 响应中，接口状态为成功只表示表达式执行成功。还需查看 `data.result` 是否为空，并核对返回的 `instance` 标签，避免把其他目标的健康样本当成当前实例的结果。
+
+## 五、控制网络边界与配置差异
+
+### 项目名称和端口分配
+
+Compose 默认按项目划分网络。两个项目都可使用 `redis` 作为内部服务名，各自的导出器在本项目网络中解析该名称。手动指定相同的全局容器名会破坏这种并行运行能力。
+
+项目隔离并不隔离宿主机端口。假设两个项目均发布 `127.0.0.1:3000`，第二个面板无法再次绑定同一地址和端口。即使通过 `-p` 设置不同的项目名，这个冲突仍然存在。
+
+示例允许用 `PANEL_PORT=3300` 改变面板的宿主机端口，容器内端口仍为 3000。若两个监控组并行运行，导出器和 Prometheus 的发布端口也必须分别调整或取消。
+
+当面板是唯一需要访问的入口时，可以取消 9121 和 9090 的宿主机映射，保留容器网络内的采集和查询地址。此时前面的宿主机直连检查将不再适用，应改从网络内验证。
+
+绑定回环地址能够缩小对外暴露范围，却不提供身份认证。同一主机上的其他进程仍可能连接这些端口。邮件正文、调试请求和指标标签应使用合成数据，避免包含真实凭据或个人信息。
+
+### 分组与文件合并
+
+分组用于选择服务，覆盖文件用于改写配置。启用 `debug` 不会自动执行某个同名覆盖文件，也不会自动把业务进程的 SMTP 地址从远端切换到 Mailpit。
+
+假设应用默认关闭邮件投递，调试配置需要同时完成两件事：选中邮件捕获服务，并把应用的投递开关和目标地址调整为本地值。只完成前者时，收件箱为空可能是应用从未发起投递。
+
+使用多份文件时，后续文件既能修改已有服务，也能新增服务。端口等序列字段有专门的合并规则，新增一个回环地址映射并不保证原有的全接口映射已经移除。
+
+例如基础配置发布 `3000:3000`，覆盖配置增加 `127.0.0.1:3000:3000`。由于绑定地址不同，两项可能同时保留，甚至在创建容器时产生端口冲突。验收对象应是合并后的 `ports` 列表。
+
+分组声明同样需要检查最终结果。普通空列表不能作为通用的清除指令。支持 `!reset` 的 Compose 版本可显式重置字段；涉及版本兼容时，也可把可选服务放入独立文件，仅在需要时加载。
+
+## 六、用配置矩阵检查服务选择规则
+
+### 比较服务名集合
+
+静态检查需要同时覆盖默认、调试、监控和组合四种模式。只检查默认模式无法区分可选服务被删除和正常过滤；只检查全部模式则无法发现某个工具意外进入默认集合。
+
+下面的 Python 示例假设当前目录只有目标配置，环境文件没有设置额外分组。子进程移除从终端继承的分组变量，显式指定配置文件，避免自动加载的覆盖文件改变检查对象。
 
 ```python
-import json, subprocess, sys
+import os
+import subprocess
 
-raw = subprocess.check_output(
-    ["docker", "compose", "config", "--format", "json"], text=True
-)
-conf = json.loads(raw)
-core_allowed = {"postgres", "redis", "api-server", "worker"}
-
-problems = []
-for name, svc in conf["services"].items():
-    profiles = svc.get("profiles", [])
-    if name not in core_allowed and not profiles:
-        problems.append(f"{name} 缺少 profile 声明")
-    if "monitor" in profiles and name in core_allowed:
-        problems.append(f"核心服务 {name} 不应挂入 monitor")
-
-if problems:
-    print("Compose 配置检查失败:")
-    print("\n".join(problems))
-    sys.exit(1)
-print(f"Compose 配置检查通过，共 {len(conf['services'])} 个服务")
+env = os.environ.copy()
+env.pop('COMPOSE_PROFILES', None)
+core = {'redis'}
+debug = {'mailpit', 'exporter'}
+monitor = {'prometheus', 'grafana', 'exporter'}
+for groups, extra in [
+    ([], set()), (['debug'], debug), (['monitor'], monitor),
+    (['debug', 'monitor'], debug | monitor), (['*'], debug | monitor),
+]:
+    cmd = ['docker', 'compose', '-f', 'compose.yaml']
+    for group in groups:
+        cmd.extend(['--profile', group])
+    out = subprocess.check_output(cmd + ['config', '--services'],
+                                  env=env, text=True)
+    actual = set(out.splitlines())
+    want = core | extra
+    if actual != want:
+        raise SystemExit((groups, want - actual, actual - want))
 ```
 
-### 5.3 精简发布与镜像构建
+输出差异依次表示当前分组、缺少的服务和额外的服务。若配置本身存在无效依赖，子进程会以非零状态结束，脚本不会把失败输出误当成空集合继续比较。
 
-构建镜像时同样可以利用 profile 过滤，只构建业务镜像，避免 CI 浪费时间去拉取 Grafana 等第三方镜像。
+可以通过假设变更检查规则是否覆盖预期风险。若删除 Mailpit 的分组声明，默认集合多出 `mailpit`；若删除导出器的调试分组，调试集合缺少 `exporter`。两种错误的全量集合都可能保持不变。
 
-此外，Compose 配置文件本身也经常被用于生成部署清单或做环境检查，我更倾向于使用不带 profile 的静态请求，通过 `config` 命令一次性把所有服务结构导出做校验。
+服务名相同也不代表设置相同。若导出器的缓存地址写错，集合比较仍能通过。镜像来源、端口绑定和依赖条件需要另行检查解析后的配置，连接地址则应通过运行时指标验证。
 
-这样既不触发容器运行，也能在提交代码阶段发现缩进错误、变量缺失或服务重名等低级问题，减少 CI 跑完构建才失败的返工成本。
+### 区分资源估算与测量
 
-```dockerfile
-FROM python:3.12-slim AS runtime
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY app ./app
-ENV PYTHONUNBUFFERED=1
-EXPOSE 8080
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+服务数量可以从配置直接计算，内存和启动耗时则取决于镜像缓存、数据规模和负载。只知道少启动两个容器，无法推算节省的内存，也无法断言就绪时间按相同比例缩短。
+
+采集规模可以先按假设计算。设每次成功抓取保留一千条时间序列，采集间隔为十五秒，目标整天在线且序列数量不变。按完整周期计算，每天抓取 `86400 ÷ 15 = 5760` 次。
+
+该目标每天约产生 `1000 × 5760 = 5760000` 个样本。若间隔改为三十秒，则约为二百八十八万个样本。这里没有计入额外生成的抓取指标，也没有假设每个样本占用固定的磁盘空间。
+
+存储还涉及索引、预写日志和压缩后的数据块。即使样本总量相近，把每次请求的唯一编号作为标签也会不断产生新序列。按操作类型或状态类别聚合，更适合观察缓存访问趋势。
+
+比较启动时间时，应将首次拉取镜像与本地已有镜像的启动分开记录。若目标是比较缓存可用时间，两组都应以首次成功读写为终点，不能一组以命令返回为准，另一组以首张图表出现为准。
+
+## 七、按服务范围停止与清理容器
+
+### 保留仍在使用的依赖
+
+调试结束后若仍需监控，适合只停止 Mailpit。导出器同时服务于两个分组，停止整个调试组涉及的全部服务会中断采集。分组没有引用计数，也不会记录某个容器归哪次启动命令所有。
+
+以下命令分为三个阶段：先停止并移除邮件容器，再停止监控链并验证缓存，最后拆除整个实验项目。需要保留运行服务时，只执行对应阶段即可。
+
+```bash
+# 结束邮件调试，保留监控链
+docker compose --profile debug stop mailpit
+docker compose --profile debug rm -f mailpit
+docker compose --profile "*" ps -a
+
+# 结束监控，保留缓存
+docker compose --profile monitor stop grafana prometheus exporter
+docker compose exec -T redis redis-cli GET profile:probe
+docker compose exec -T redis redis-cli PING
+
+# 仅在整个实验结束后执行
+docker compose --profile "*" down
 ```
 
-## 六、覆盖文件与快捷命令封装
+缓存键可能已自然过期，因此清理后的 `GET` 返回空值不代表 Redis 已停止。`PING` 用于确认进程仍可响应；若需确认保留了原容器，可比较停止监控前后的 `docker compose ps -q redis` 输出。
 
-### 6.1 override 覆盖边界
+`stop` 保留容器，`rm` 删除已停止的服务容器，`down` 则面向项目拆除所选容器和相关网络。只想关闭调试工具时，不宜用带调试分组但不限定服务的 `down`，默认服务也可能被纳入范围。
 
-`docker-compose.yml` 负责定义服务结构和 profile 归属，而环境差异通过 `compose.override.yaml` 或 `-f` 显式叠加，不建议把所有环境变量逻辑塞进主文件。
+### 核对数据与运行状态
 
-覆盖文件里最容易犯的错误是以为能通过置空 `profiles: []` 去掉主文件里的 profile。实际行为往往不符合直觉，因此不要把 profile 开关放在覆盖文件里，而应直接在主文件里定义清楚。
+容器与卷的生命周期不同。普通 `down` 默认不删除命名卷；匿名卷即使保留，也不保证后续创建的容器会自动挂回原卷。需要跨实验保存的数据应显式定义存储位置和保留规则。
 
-对于确实需要在不同环境启用的同类服务，例如测试环境需要开启调试网关，最安全的方式是在主文件里保持 profile 归属不变，由启动命令决定是否显式拉起它。
+`--remove-orphans` 用于清理项目中已不在配置定义内的服务容器，不是关闭某个分组的专用选项。多套配置共用项目名时，清理前需要核对文件集合，避免误删其他配置仍在使用的服务。
 
-覆盖文件只能调整已声明服务的字段，不能凭空继承主文件里被隐藏的 profile 语义；如果某个调试服务在覆盖文件中改了配置，它仍然属于原来的 profile。
-
-### 6.2 Makefile 常用入口
-
-团队落地时最容易出错的是记不住该传哪些参数，我习惯在仓库根目录放一份简洁的 Makefile 封装高频命令，并给全量启动加二次确认。
-
-```makefile
-COMPOSE := docker compose
-
-up-core:
-	$(COMPOSE) up -d
-
-up-debug:
-	$(COMPOSE) --profile debug up -d
-
-up-monitor:
-	$(COMPOSE) --profile debug --profile monitor up -d
-
-logs:
-	$(COMPOSE) logs -f --tail=100 api-server
-
-down:
-	$(COMPOSE) --profile debug --profile monitor down --remove-orphans
-```
-
-使用这些快捷入口后，新人只需执行 `make up-core` 即可启动干净的基础栈，不会稀里糊涂把监控栈全部带起。
-
-Makefile 里最好把 `down` 目标也列出所有常用 profile，否则清理时如果只执行不带参数的 `down`，已启用的调试容器可能不会全部移除，留下孤儿容器占用端口。
-
-同时在目标前加一行简短注释说明需要的资源，比如“监控栈额外占用约 1.5 GB 内存”，比让新人自己猜要友好得多，也更符合团队协作习惯。
-
-## 七、健康检查与可观测性联动
-
-### 7.1 分层健康检查策略
-
-profile 切换后，最容易出现的问题是 `depends_on` 配上 `service_healthy`，但被依赖服务属于未激活 profile，导致启动卡住或直接失败。
-
-因此所有健康检查只放在基础服务之间，调试与监控组件应允许独立启动，不要阻塞主业务流；同时为数据库和缓存配置合理的 `start_period` 与重试次数。
-
-在资源紧张的开发机上，数据库首次初始化往往超过十秒，如果 `start_period` 设得过短，业务容器会被反复重启并把 CPU 打满，看起来像程序崩溃，实际只是健康门槛太苛刻。
-
-把初始化阶段和稳定阶段分开配置，确保只有真正不可用才标记 unhealthy，同时配合合理的 `interval` 与 `timeout`，能显著减少无意义的容器抖动。
-
-### 7.2 日志聚合与指标采集
-
-启用 `monitor` profile 后，Prometheus 通过 Docker 网络内的服务名抓取指标，Grafana 数据源配置也直接用容器名而非 `localhost`。
-
-调试组件接入监控时，要特别注意不要把生产凭据或敏感环境变量通过 Compose 文件注入到本地调试容器，否则日志汇总时容易连带把密钥带到指标标签里。
-
-我们在 `monitor` profile 里还专门挂了一份本地脱敏配置，只采集业务指标和基础资源指标，关闭高基数标签，避免笔记本跑几天就被时序数据撑爆磁盘。
-
-为了避免本地开启监控后拖慢构建，我通常会先预览解析结果，确认哪些服务会被启动，再决定是否继续。
-
-```text
-$ docker compose --profile debug config --services
-api-server
-postgres
-redis
-worker
-mailpit
-
-$ docker compose --profile debug,mointor config --services
-WARN: profile "mointor" 未匹配任何服务，已忽略
-api-server
-postgres
-redis
-worker
-mailpit
-```
-
-## 八、六个高频坑与上线检查清单
-
-### 8.1 六个高频踩坑对照
-
-| 序号 | 高频坑 | 触发后果 | 规避方案 |
-| --- | --- | --- | --- |
-| 1 | 调试服务忘记写 profiles | 生产误拉起，暴露调试端口 | CI 脚本强制校验非白名单服务 |
-| 2 | 基础服务反向 depends_on 调试组件 | 未激活 profile 时启动失败 | 业务只依赖基础服务，通过变量切换 |
-| 3 | 使用 `--profile "*"` 启动线上环境 | 把监控与测试桩一起推上线 | 生产命令禁用通配符 profile |
-| 4 | 手写固定 container_name | 切换 profile 时发生命名冲突 | 移除手写名称，让 Compose 自动生成 |
-| 5 | profile 拼写错误但命令未报错 | 目标组件没有启动，排查半天 | 启动前用 `config --services` 预览 |
-| 6 | 监控端口绑定 `0.0.0.0` | 局域网可直接访问 Grafana 数据 | 一律绑定 `127.0.0.1` 并设强密码 |
-
-### 8.2 上线前检查清单
-
-- 确认所有调试、监控、压测、可视化组件均显式声明 `profiles`，且核心业务服务未反向依赖它们。
-- 在 CI 中执行 `docker compose config --services` 与自定义校验脚本，阻断无 profile 的非核心服务。
-- 生产发布命令明确写出服务名或使用生产专用 Compose 文件，禁止使用 `--profile "*"`。
-- 检查所有调试与监控端口均绑定 `127.0.0.1`，并设置认证或仅限内网访问。
-- 核对 `.env` 与 `COMPOSE_PROFILES` 在开发、预发、生产之间相互隔离，避免环境变量串味。
-- 确认基础服务健康检查 `start_period` 充足，且切换 profile 不会触发 `container_name` 冲突。
-- 文档或 Makefile 中为团队提供明确的常用命令入口，并约定关闭栈时使用 `down --remove-orphans`。
-- 在本地完成一次仅核心栈启动与一次完整调试栈启动对比，验证内存占用和启动耗时符合预期。
+最终检查应区分配置与现场：`config --services` 说明下一次按组启动会选中哪些服务，`ps -a` 显示项目内已有容器的状态，实际读写或指标查询才说明数据路径是否正常。

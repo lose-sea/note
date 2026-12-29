@@ -1,366 +1,355 @@
 # MySQL GROUP BY 优化实战：松散索引扫描与临时表消除
 
-> 一张 1800 万行的订单流水表，一条按用户分组的聚合查询平时 120ms，大促期间突然飙到 4.8 秒，监控显示磁盘临时表每秒写入 320MB。
-> 切进慢日志才发现执行计划里挂着刺眼的 `Using temporary; Using filesort`，而开发以为建了联合索引就能直接消除排序。
-> 我们沿着 B+ 树访问路径重写了索引与聚合语句，最终把松散索引扫描稳定锁进执行计划，P99 压回 18ms，临时表落盘彻底归零。
+同一份订单明细，按用户取最早的下单时间，和按用户取最早下单时间并统计订单数，只差一个 `COUNT(*)`。前者可能只需定位各组的边界，后者必须把每笔符合条件的订单计入总数。
 
-在业务系统里，`GROUP BY` 是报表、账单汇总、去重计数与排行榜的高频入口。很多开发只要看到慢查询，第一反应就是调大 `tmp_table_size` 或加长 `sort_buffer_size`，结果内存居高不下，临时表落盘的问题反而被掩盖到更糟的并发时段才爆发。
+两条查询却都可能不建分组临时表。关键在于区分两个问题：聚合函数能否跳过组内记录，输入顺序能否保证同一组的记录连续出现。覆盖索引解决的则是第三个问题：计算所需的列能否直接从索引中取得。
 
-这篇文章记录一次 1800 万行流水表的完整调优过程，讲清楚松散索引扫描（Loose Index Scan）、紧凑索引扫描（Tight Index Scan）与临时表消除的触发机理，并给出可直接复用的索引改写、参数调优、自动巡检与上线验收脚本。
+以下示例采用 MySQL 8.0.28 及以上的 8.0 系列版本，存储引擎为 InnoDB。样例结果按插入数据推导，执行计划取决于具体版本、统计信息和数据分布。
 
-## 一、慢查询现场与执行计划拆解
+## 一、用订单明细确定分组的统计口径
 
-### 1.1 线上慢查询现象
+### 表结构与状态约定
 
-出问题的表叫 `order_fact`，单表 1836 万行，日均新增 45 万行。慢查询是一条很典型的用户首单时间查询：按 `user_id` 分组取 `MIN(created_at)` 与总笔数，用来做新客回归运营分层。
+假设每行代表一笔订单，`status` 为 0 表示未支付，1 表示已支付，2 表示已退款。`created_at` 记录订单创建时间，所有时间按同一时区写入，不记录支付事件的发生时间。
 
-平时因为查询命中了热数据缓存或走的是少量用户过滤，平均耗时 120ms。大促零点和两点定时任务重叠，成千上万条无过滤条件的汇总请求同时打进来，MySQL 并发会话里同时涌出几十个磁盘临时表，IO 利用率冲到 95%。
-
-现场抓到的原始 SQL 和表结构非常朴素，只有主键 `id` 和一个 `user_id` 单列索引：
+统计目标是每个用户当前处于已支付状态的订单笔数，以及这些订单中最早的创建时间。已经退款的订单不参与计算。若需要历史上首次支付成功的时间，则必须有支付时间或支付事件记录。
 
 ```sql
 CREATE TABLE order_fact (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
   shop_id BIGINT UNSIGNED NOT NULL,
-  order_no VARCHAR(32) NOT NULL,
+  status TINYINT UNSIGNED NOT NULL,
   amount_cents INT UNSIGNED NOT NULL,
-  status TINYINT NOT NULL,
   created_at DATETIME NOT NULL,
   PRIMARY KEY (id),
   KEY idx_user (user_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB;
+```
 
--- 大促期间触发落盘的慢查询
-SELECT user_id, MIN(created_at) AS first_order_at, COUNT(*) AS order_cnt
+在空的实验库中创建上表。初始二级索引只包含用户编号和 InnoDB 随二级索引保存的主键值。这个设计能提供用户顺序，却不能直接判断订单状态，也不能提供创建时间。
+
+### 并列时间与缺失分组
+
+下列八笔订单分别覆盖同一用户跨店下单、同一秒创建多笔订单、较早的订单已经退款，以及某个用户没有合格订单四种情况。插入顺序刻意不同于创建时间顺序。
+
+```sql
+INSERT INTO order_fact
+  (user_id, shop_id, status, amount_cents, created_at)
+VALUES
+  (11, 7, 1, 1200, '2026-12-03 09:00:00'),
+  (12, 7, 1,  500, '2026-12-02 10:00:00'),
+  (11, 7, 2,  800, '2026-12-01 08:00:00'),
+  (11, 8, 1,  300, '2026-12-02 08:00:00'),
+  (13, 8, 0,  600, '2026-12-02 09:00:00'),
+  (12, 7, 1,  400, '2026-12-02 10:00:00'),
+  (11, 7, 1,  900, '2026-12-08 00:00:00'),
+  (14, 9, 1,  200, '2026-12-01 00:00:00');
+```
+
+基准查询先用 `WHERE` 限定参与统计的订单，再按用户聚合。保留原始查询作为正确性对照，后续索引实验只改变访问路径，不改变订单范围和输出列。
+
+```sql
+SELECT user_id,
+       MIN(created_at) AS first_created_at,
+       COUNT(*) AS order_cnt
 FROM order_fact
 WHERE status = 1
 GROUP BY user_id;
 ```
 
-### 1.2 执行计划定位拆解
+下表按用户编号展示预期结果，便于逐行核对。查询没有指定 `ORDER BY`，数据库可以按不同次序返回这三行，验收时应按用户编号匹配结果。
 
-先跑 `EXPLAIN` 看表象，`key` 虽然选了 `idx_user`，但 `Extra` 赫然写着 `Using where; Using index; Using temporary; Using filesort`。
+| 用户编号 | 最早创建时间 | 订单笔数 | 推导依据 |
+| --- | --- | ---: | --- |
+| 11 | 2026-12-02 08:00:00 | 3 | 排除 12 月 1 日的退款订单，保留两个店铺的订单 |
+| 12 | 2026-12-02 10:00:00 | 2 | 创建时间相同，主键不同 |
+| 14 | 2026-12-01 00:00:00 | 1 | 只有一笔已支付订单 |
 
-很多人看到 `Using index` 就以为走了覆盖索引万事大吉，其实这里的 `Using temporary; Using filesort` 意味着它先把所有满足 `status = 1` 的行按 `user_id` 摊平，再塞进临时表里重排聚合。
+三组笔数之和为六，与表中状态为 1 的行数一致。用户 13 在过滤后没有记录，因此不存在对应分组。把 `COUNT(*)` 换成 `COUNT(user_id)` 也不会产生一条零值记录。
 
-更关键的细节藏在 `Handler_read_*` 计数里。我们执行前后各读一次 `SHOW SESSION STATUS LIKE 'Handler_read%'`，发现 `Handler_read_rnd_next` 飙到 1835 万以上。
+若报表必须包含零笔订单的用户，驱动表应提供完整用户集合。订单状态条件放在左连接的 `ON` 子句中，再对订单侧非空主键计数。此时 `COUNT(*)` 会把未匹配时补出的空行也算作一笔。
 
-这说明它几乎把整个二级索引逐条扫了一遍，每一条记录都触发了回表校验 `status = 1`，磁盘临时表的写入量也就是在这一步叠起来的。
+### 最早时间与首笔订单
 
-如果是 `idx_user(user_id)` 单列索引，二级索引里根本没有 `status` 字段，优化器只能拿着主键回聚簇索引逐行判断 `status = 1`，相当于 1800 万次随机单行回表。这才是大促并发下磁盘临时表和 IO 同时爆掉的真正元凶。
+`MIN(created_at)` 只能确定一个时间值，不能标识对应的订单。以用户 11 为例，按插入顺序分配主键时，最小的已支付订单编号属于 12 月 3 日，而最早创建的合格订单属于 12 月 2 日。
 
-把执行计划切到 JSON 格式后，问题点一目了然：访问类型是 `ref`，但分组阶段同时标了 `using_temporary_table` 与 `using_filesort`，意味着每行回表后还要再进临时表重排：
+若同时计算 `MIN(id)` 和 `MIN(created_at)`，这两个值可能来自不同行。按最早时间连接回明细表也存在另一种风险：用户 12 的两笔订单都会匹配，结果不再是每位用户一行。
 
-```json
-{
-  "query_block": {
-    "cost_info": {"query_cost": "482913.40"},
-    "grouping_operation": {
-      "using_temporary_table": true,
-      "using_filesort": true,
-      "table": {"table_name": "order_fact", "access_type": "ref",
-                "key": "idx_user", "rows_examined_per_scan": 18352000}
-    }
-  }
-}
+需要唯一订单时，可以在过滤后的明细上计算 `ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at, id)`，再在外层保留序号为 1 的行。这里的主键只用于打破时间并列，窗口计算的排序代价需单独评估。
+
+## 二、从索引键序推导分组访问路径
+
+### 单列索引的访问代价
+
+使用 `idx_user` 扫描时，同一个用户的订单在索引中相邻。过滤掉不合格订单不会改变剩余记录的相对顺序，因此即使没有覆盖全部列，按用户顺序聚合仍然有可能成立。
+
+代价在于读取缺失列。沿二级索引取得主键后，执行器还需访问聚簇索引才能检查状态并取得时间。主键定位次数与物理读盘次数并不相等，同一数据页可以容纳多笔订单，也可能已在缓冲池中。
+
+另一种候选方案是直接扫描聚簇索引，读取整行后过滤，再按用户汇总。主键顺序不保证用户连续，执行器可能借助内部临时表保存多个尚未完成的分组。小表上采用这种方案并不说明索引定义有误。
+
+### 等值前缀与组内顺序
+
+为基准查询增加联合索引后，可以利用状态定位区间，利用用户编号识别组界，再从索引项取得创建时间。以下语句应在记录初始计划之后执行，保留原单列索引以便比较。
+
+```sql
+ALTER TABLE order_fact
+  ADD INDEX idx_status_user_created (status, user_id, created_at),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
+ANALYZE TABLE order_fact;
+
+EXPLAIN FORMAT=TREE
+SELECT user_id, MIN(created_at) AS first_created_at, COUNT(*) AS order_cnt
+FROM order_fact
+WHERE status = 1
+GROUP BY user_id;
 ```
 
-## 二、松散索引扫描触发条件剖析
+按联合索引的升序键序，状态为 1 的区间内，用户编号依次为 11、11、11、12、12、14。用户 11 的三个时间依次落在 2 日、3 日和 8 日。用户 12 的两条同秒记录则由主键区分。
 
-### 2.1 三类扫描路径差异
+当输入首次从 11 变成 12 时，后续不再出现用户 11。执行器可以输出已经算好的最早时间和笔数，重新初始化下一组的聚合状态。最后一个分组在输入结束时输出。
 
-理解 `GROUP BY` 优化，必须把 MySQL 看到的执行路径分成四类：松散索引扫描、紧凑索引扫描、跳跃扫描（8.0.13+）以及临时表加排序。它们对 B+ 树的访问方式完全不同。
+这种按键序连续读取并完成分组的路径属于紧凑索引扫描（Tight Index Scan）的典型应用。过滤区间中的六条记录都要参与计数，但聚合阶段不必同时保存三个用户的中间结果。
 
-松散索引扫描像“跳着读词典”：因为索引已经按分组键有序排列，引擎读完某个 `user_id` 的第一条记录后，看到下一个 `user_id` 变了，就直接把指针跳到下一个分组开头，中间重复的同组记录完全跳过。1800 万行里如果只有 80 万个不同 `user_id`，访问量直接少一个数量级。
+索引覆盖表示所需列都在索引内。对于 InnoDB 一致性读，遇到需要进一步判断版本可见性的记录时，仍可能访问聚簇索引。执行计划中的覆盖标记不能作为底层聚簇页访问次数恒为零的证明。
 
-紧凑索引扫描则像“顺着读”：当查询里同时包含 `MIN(created_at)` 和 `MAX(created_at)` 这类需要组内两端值的聚合时，优化器无法只读每组的边界，就得把每个分组的所有索引项顺序扫过一遍，但好处是依然保持索引顺序、不需要临时表。
+### 多值范围为何打断组序
+
+把过滤条件改成 `status IN (1, 2)`，按同一索引顺序读完已支付区间之后，退款区间又会出现用户 11。若在第一次遇到用户 12 时就输出用户 11 的最终结果，退款订单将被遗漏。
+
+把分组键扩展为 `(status, user_id)` 能使每个组合连续，却会把同一用户的两种状态拆成两行。只有报表本来就按状态分别展示时，这种改写才符合需求。
+
+范围条件本身并不排斥有序分组。例如固定状态后再限制 `user_id BETWEEN 11 AND 12`，范围落在分组列上，保留的记录仍按用户相邻排列。判断依据是区间拼接后相同分组键是否会再次出现。
+
+| 索引列顺序 | 固定状态后按用户聚合 | 主要取舍 |
+| --- | --- | --- |
+| `user_id` | 用户连续，缺少状态和时间 | 适合直接定位某位用户，汇总时需要读取明细 |
+| `status, user_id, created_at` | 状态区间内用户连续且覆盖 | 跨状态按用户合并时组可能分散 |
+| `status, created_at, user_id` | 同一用户可能散布在多个时间点 | 短时间窗口可以缩小扫描区间 |
+| `user_id, status, created_at` | 同一用户的记录相邻 | 只按状态过滤时缺少单一连续的状态区间 |
+
+## 三、松散索引扫描的条件与边界
+
+### 按组定位首尾键值
+
+松散索引扫描（Loose Index Scan）利用有序索引定位不同分组的边界。对只取最小值的查询，在找到当前组首个符合条件的值之后，可以按键前缀寻找下一组，无须依次检查中间的每个时间值。
+
+对于单表极值聚合，容易验证的一种写法是让分组列依次构成索引最左前缀，紧接着的索引列作为极值参数。分组列需要完整索引值，字符串前缀索引无法区分截断后相同的不同分组。
+
+下面两条查询都固定状态并显式按状态和用户分组。由于过滤后状态只有一个值，增加状态分组列不会改变用户粒度。两条语句的差别仅在于第二条还要统计笔数。
+
+```sql
+EXPLAIN
+SELECT user_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
+FROM order_fact
+WHERE status = 1
+GROUP BY status, user_id;
+
+EXPLAIN
+SELECT user_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at,
+       COUNT(*) AS order_cnt
+FROM order_fact
+WHERE status = 1
+GROUP BY status, user_id;
+```
+
+第一条语句中的最小值和最大值针对同一索引列，可以分别从组的两端取得。以用户 11 为例，2 日和 8 日已经确定时间跨度，3 日的记录不会改变任一极值。
+
+第二条语句却不能只读两端。假设在 3 日再插入一笔合格订单，首尾时间保持不变，笔数从三变为四。仅凭边界键无法区分这两种数据集，普通明细索引也没有提供当前快照下的精确分组计数。
+
+额外谓词同样会改变判断。例如再要求 `shop_id = 7`，用户 11 在 2 日的订单属于店铺 8，原来的组首已经不符合条件。现有联合索引没有店铺列，无法只靠时间边界确定答案。
 
 ```mermaid
 flowchart TD
-    Q["GROUP BY 查询解析"] --> W{"WHERE 是否限定分组前缀?"}
-    W -- 否 --> T1["无法使用松散扫描"]
-    W -- 是 --> A{"聚合函数是否全为 MIN/MAX/COUNT DISTINCT?"}
-    A -- 否 --> T2["降级为紧凑扫描或临时表"]
-    A -- 是 --> P{"前缀列是否只含等值条件?"}
-    P -- 否 --> T3["降级为临时表 + Filesort"]
-    P -- 是 --> L["松散索引扫描 Loose Index Scan"]
-    L --> R1["按组跳跃读取 B+ 树, 零临时表"]
-    T2 --> R2["顺序扫描索引, 零临时表但有全组遍历"]
-    T3 --> R3["创建内存/磁盘临时表并排序"]
+    A["确定过滤后的分组键"] --> B{"候选索引能保持同组连续吗？"}
+    B -->|否| C["比较临时表聚合与排序后聚合"]
+    B -->|是| D{"单表极值能由索引边界确定吗？"}
+    D -->|是| E["比较松散扫描和连续扫描的成本"]
+    D -->|否| F["逐条读取并更新当前组"]
+    C --> G["单独检查最终输出排序"]
+    E --> G
+    F --> G
 ```
 
-### 2.2 触发松散扫描条件
+### 去重聚合与跳跃扫描
 
-松散索引扫描并不是优化器心情好就会用的，它有一组非常严格的前置条件。只要有一条不满足，执行计划就会退回临时表或紧凑扫描。下面这张表整理了我在源码和实测中核对的六个关键条件：
+没有聚合函数的 `SELECT DISTINCT status, user_id` 也可能利用索引前缀跳过重复组合。这里的去重对象是状态和用户组成的二元组，跨状态重复出现的用户仍会产生多个结果。
 
-| 触发条件 | 具体要求 | 常见反例 | 排查方式 |
-| --- | --- | --- | --- |
-| 索引前缀对齐 | 索引最左前缀完全匹配 `GROUP BY` 列 | 索引是 `(status, user_id)` 却只按 `user_id` 分组 | 看 `SHOW INDEX` 列顺序 |
-| 前缀仅等值过滤 | 前缀预列只能用 `=` 或 `IS NULL` | 左侧列用 `IN (...)` 或范围 `>` | 改写 `WHERE` 条件验证 |
-| 聚合函数受限 | 只允许 `MIN`、`MAX`、`COUNT(DISTINCT)` | 混入 `SUM`、`AVG` 或 `COUNT(*)` 需额外扫组 | 对比 `EXPLAIN` 与 `Handler` |
-| 无组内非聚合列 | `SELECT` 只能输出分组列或受限聚合 | 多选了 `shop_id` 或表达式列 | 检查 `SELECT` 列表 |
-| HAVING 谨慎约束 | 不对非分组列做过滤 | `HAVING SUM(amount) > 100` | 改写为子查询再过滤 |
-| 优化器开关开启 | `groupby_loose_scan=on` | 特定 SQL Hint 关闭或成本误判 | `SHOW VARIABLES LIKE 'optimizer_switch'` |
+MySQL 还支持部分不带 `GROUP BY` 和顶层 `DISTINCT` 的去重聚合使用松散扫描，例如在满足索引条件时计算 `COUNT(DISTINCT user_id)`。该优化不能直接推广到按用户统计不同店铺数的查询。
 
-注意 `COUNT(*)` 和 `SUM` 会直接破坏松散扫描的“跳跃”特性，因为不做全组遍历就算不出准确总和。很多人误以为 `COUNT(*)` 也能跳跃，实际在 `GROUP BY` 结构里 `COUNT(*)` 必须知道组内总行数，因此 MySQL 在包含 `COUNT(*)` 时不会采用松散扫描。
+样例中用户 11 有三笔合格订单，却只涉及两家店铺。`COUNT(DISTINCT shop_id)` 会返回二，不能替代订单计数。若只对创建时间去重，用户 12 的两笔订单也会被合并。
 
-下面两条对照 SQL 能直观看出差异：仅取每组最小值时优化器可走跳跃读；一旦同时取首尾两端，就只能退回紧凑顺序扫描：
+范围优化中的 Index Skip Scan 用于在缺少部分前导键约束时，枚举前缀值并对后续键执行范围查找。MySQL 8.0 的这项访问方法不适用于带 `GROUP BY` 或 `DISTINCT` 的查询。
+
+`optimizer_switch` 中的 `loosescan` 对应半连接优化策略，`skip_scan` 对应范围跳跃扫描。两者都不是分组松散扫描的专用开关。指定索引也不能让普通计数从首尾键推导出组内行数。
+
+### 分组密度与定位成本
+
+设过滤后共有 N 条记录，分为 G 个非空组。只取非空时间列的最小值时，每组一个候选值就能表示答案，平均每组包含 N/G 条记录。这个比值描述可跳过记录的空间，不是执行时间的加速倍数。
+
+假设一百万笔订单平均分给一千个用户，每组一千笔。改成平均分给五十万个用户，每组只剩两笔。后一种分布下，读取首尾两个极值已经涉及每组的全部记录，反复定位边界的额外成本就更值得关注。
+
+即使平均值相同，少量大组与大量单行组混合时，局部区间的表现也可能不同。按用户编号分段查询时，应分别覆盖大组所在区间和只有零散订单的区间，避免用全表平均组长推断局部成本。
+
+## 四、时间窗口与结果排序的索引取舍
+
+### 时间过滤和用户分组
+
+假设报表只统计 12 月 1 日至 7 日的已支付订单。时间条件可以写成左闭右开的区间，起点为 1 日零时，终点为 8 日零时。这样能保留用户 14 的订单，同时排除用户 11 在 8 日零时创建的订单。
+
+若使用 `BETWEEN` 并把结束值写成 8 日零时，左右端点都会被纳入统计，相邻两期报表可能重复计数。改用 7 日最后一秒作为上限，则在字段升级为带小数秒的类型后可能遗漏记录。
+
+在 `(status, user_id, created_at)` 上，时间条件位于未固定的用户编号之后。符合日期条件的订单分布在多个用户区间中，通常不能只靠一次连续范围定位就排除所有过期订单。
+
+反过来，把时间提到用户之前可以连续读取指定状态下的一周数据，但不同用户的订单会按时间交错。此时先缩小输入再用临时表分组，可能比维持用户顺序扫描大量历史记录更省资源。
+
+假设同一状态下每天恰好有一万笔订单，保留三百六十五天。按状态读取全年区间要覆盖三百六十五万条索引项，按状态和日期读取一周区间只覆盖七万条。这是两种连续区间长度的比较，尚未计入聚合成本。
+
+若输入窗口扩展到全年，两种索引能够排除的记录数趋于相同。此时用户顺序带来的好处更明显，尤其是分组数接近订单数、临时表需要维护大量键值时。
+
+### 按自然日建立分组键
+
+日报的统计粒度是日期和用户的组合。只按原始时间戳排序，同一天的记录虽然连续，但同一用户在上午和下午的订单之间可能夹有别人的订单。因此日内仍需考虑用户顺序。
+
+可以把自然日定义为生成列，再把状态、自然日和用户依次放入索引。以下是独立的日报索引实验，与只按用户汇总的基准查询用途不同。
 
 ```sql
--- 松散扫描友好: 仅聚集 MIN/MAX, 且前缀列全为等值
-SET SESSION optimizer_switch='groupby_loose_scan=on';
-SELECT user_id, MIN(created_at) AS first_at
-FROM order_fact WHERE status = 1 GROUP BY user_id;
-
--- 需要组内首尾两端时, 优化器改为紧凑索引扫描
-SELECT user_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
-FROM order_fact WHERE status = 1 GROUP BY user_id;
-```
-
-## 三、覆盖索引与临时表消除实践
-
-### 3.1 覆盖索引设计原则
-
-回到我们的慢查询，它既需要 `COUNT(*)` 又需要 `MIN(created_at)`，还带了 `WHERE status = 1`。这意味着单靠 `idx_user(user_id)` 肯定没戏，必须从索引结构上一次性满足“等值前缀 + 分组列 + 聚合列”的全覆盖。
-
-我们最终设计的新联合索引是 `INDEX idx_status_user_created (status, user_id, created_at)`。这三个字段把 `WHERE status = 1` 当作最左等值前缀、`user_id` 当作分组列、`created_at` 当作聚合最小列。
-
-整条查询完全走索引覆盖扫描，连一次聚簇索引回表都不需要；对于大促前 1800 万行量级的热表来说，省掉随机回表比调大任何内存缓冲区都更根本。
-
-加上联合索引后，`Handler_read_rnd_next` 降为 0，`Using temporary; Using filesort` 消失了，`Extra` 只剩 `Using where; Using index`。
-
-原因很好理解：B+ 树叶子节点按 `(status, user_id, created_at)` 字典序排列，对于固定 `status = 1` 的区间，记录天生按 `user_id` 有序、组内按 `created_at` 升序，扫到每组第一条就是 `MIN(created_at)`。
-
-### 3.2 隐式排序消除技巧
-
-不少工程师在 MySQL 5.7 时代习惯在 `GROUP BY` 后面加 `ORDER BY NULL` 来消除隐式排序，到了 MySQL 8.0 这个习惯可以退休了，因为 8.0 默认不再对 `GROUP BY` 做隐式排序。
-
-但这不代表排序消失了，如果 SQL 里显式写了 `ORDER BY user_id`，且索引顺序不匹配，照样触发 filesort。因此重点是盯住执行计划里的 `using_filesort`，而不是迷信关键字。
-
-如果业务只需要 `MIN(created_at)` 而不需要 `COUNT(*)`，我们可以把 `COUNT(*)` 拆成两个请求，或者利用 `COUNT(DISTINCT)` 来激活更激进的执行路径。比如“按用户统计不同店铺数”可以直接改写成 `COUNT(DISTINCT shop_id)`，再建映射前缀索引。
-
-不过 `COUNT(DISTINCT col)` 只有在索引包含该列且组内无多余排序时才会走松散扫描。如果 `EXPLAIN` 看不到相关优化，可以用 `optimizer_switch` 临时关闭 `groupby_loose_scan` 做 A/B 对比，确认优化器是因为成本估算误判还是因为语法条件根本不满足。
-
-## 四、紧凑扫描与跳跃扫描取舍
-
-### 4.1 随机回表与顺序扫描
-
-松散扫描看起来最快，但它有一个隐藏代价：每次从一个分组跳到下一个分组，在 B+ 树里都是一次新的查找定位。如果分组基数极高（比如 1800 万行里有 1700 万个不同 `user_id`），每次分组只含一行，那么松散扫描几乎没有“跳过”收益，反而放大了索引树定位开销。
-
-在这种情况下，紧凑扫描反而是更优解。比如统计每个用户的 `MIN(created_at)` 和 `MAX(created_at)`，优化器会顺着 `(status, user_id, created_at)` 叶子节点连续顺序读取，CPU 缓存命中率高，且不会产生任何临时表。
-
-我们在测试库里构造了低基数（只有 200 个用户、2000 万行）和高基数（1500 万用户、2000 万行）两组对照数据。低基数组里松散扫描把 2000 万行降到 200 次索引定位，快 12 倍；高基数组里松散扫描与紧凑扫描相差不到 4%，此时再强行 `FORCE INDEX` 走松散路径反而容易抖动。
-
-用会话级状态计数器对照优化前后的扫描开销，`Handler_read_rnd_next` 和归并排序轮次的变化最能说明问题：
-
-```text
--- 优化前: 单列索引 idx_user(user_id)
-Handler_read_next     : 13420881
-Handler_read_rnd_next : 18352040
-Sort_merge_passes     : 19
-
--- 优化后: 联合覆盖索引(status,user_id,created_at)
-Handler_read_next     : 1420316
-Handler_read_rnd_next : 0
-Sort_merge_passes     : 0
-```
-
-### 4.2 跳跃扫描适用边界
-
-有些分组查询无法满足最左前缀等值条件，比如只有二级索引 `(status, user_id, created_at)`，但查询写的是 `WHERE status > 0 GROUP BY user_id` 或者直接按 `shop_id` 分组。
-
-MySQL 8.0.13 引入了索引跳跃扫描（Index Skip Scan），允许跳过缺失前缀列，在非前缀列上做类似松散扫描的跳跃读取，给不规则条件留了一条优化通道。
-
-跳跃扫描的生效条件是：索引前缀列基数必须很低（比如 `status` 只有 0、1、2 三个枚举值），否则优化器会拆成太多区间导致规划耗时暴涨。
-
-同时需要配合 `optimizer_switch='skip_scan=on'`，必要时用优化器提示 `/*+ SKIP_SCAN(t idx_status_user_created) */` 强制指定，避免优化器误判成本。
-
-我们可以用一张表横向比较五种 `GROUP BY` 访问路径的特征与适用边界：
-
-| 访问路径 | 是否建临时表 | 是否排序 | 最优数据特征 | 风险点 |
-| --- | --- | --- | --- | --- |
-| 松散索引扫描 | 否 | 否 | 分组前有等值前缀、基数目适中 | 高基数跳跃开销增大 |
-| 紧凑索引扫描 | 否 | 否 | 聚合需扫组内、索引全序匹配 | 无法跳过重复组内值 |
-| 跳跃扫描 | 否 | 否 | 缺少最左低基数前缀列 | 前缀基数高会规划超时 |
-| 覆盖索引 + 内存临时表 | 是（内存） | 常伴随 | 聚合含 SUM/AVG 等复杂函数 | 超内存阈值瞬间转磁盘 |
-| 磁盘临时表 + Filesort | 是（InnoDB 盘） | 是 | 无法覆盖、条件打乱索引序 | 并发高时 IO 抖动严重 |
-
-## 五、表达式分组与临时表引擎
-
-### 5.1 函数索引改写方案
-
-业务里几乎所有按天、按月的 `GROUP BY` 都长这样：`GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d')` 或 `GROUP BY DATE(created_at)`。在历史开发习惯里，只要列上套了函数，优化器就认定它无法利用索引顺序，只能老老实实扫完所有行再建临时表。
-
-MySQL 8.0.13 支持函数索引（Functional Key Parts），我们可以直接定义 `INDEX idx_day_status ((DATE(created_at)), status)`。
-
-更实用的是建组合函数索引 `INDEX idx_day_user ((DATE(created_at)), user_id)`，只要查询里写的表达式与索引定义完全一致，优化器就能识别它走覆盖扫描并按日有序输出，不需要落地临时表。
-
-```sql
--- 函数索引: MySQL 8.0.13+ 直接对表达式建索引
 ALTER TABLE order_fact
-  ADD INDEX idx_day_user ((DATE(created_at)), user_id),
-  ADD INDEX idx_status_user_created (status, user_id, created_at),
-  DROP INDEX idx_user,
-  ALGORITHM=INPLACE, LOCK=NONE;
+  ADD COLUMN order_day DATE GENERATED ALWAYS AS (DATE(created_at)) VIRTUAL,
+  ADD INDEX idx_status_day_user (status, order_day, user_id);
 
--- 按天按用户汇总, 命中 idx_day_user 且无需临时表
 EXPLAIN FORMAT=TREE
-SELECT DATE(created_at) AS day_key, user_id, COUNT(*) AS cnt
+SELECT order_day, user_id, COUNT(*) AS order_cnt
 FROM order_fact
-WHERE created_at >= '2026-12-01' AND created_at < '2026-12-08'
-GROUP BY DATE(created_at), user_id;
-
--- 聚合含函数时确认 GROUP BY 表达式与索引完全一致
--- 注意若写成 DATE_FORMAT(created_at, '%Y-%m-%d') 不会匹配 DATE(created_at)
+WHERE status = 1
+  AND order_day >= '2026-12-01'
+  AND order_day <  '2026-12-08'
+GROUP BY order_day, user_id;
 ```
 
-### 5.2 内存临时表与落盘
+按样例计算，1 日有用户 14 的一笔，2 日有用户 11 的一笔和用户 12 的两笔，3 日有用户 11 的一笔。结果共四组、五笔。若去掉日期分组，用户 11 的两个日期应合并成一组。
 
-即便索引已经极致覆盖，仍有一类查询绕不开临时表，比如跨维度漏斗统计、`GROUP BY` 包含来自多张表拼接的表达式，或者 `HAVING` 对聚合结果做复杂过滤。这时重点就从“消除临时表”转为“让临时表留在内存里且不拖垮并发”。
+直接引用生成列能让范围条件和分组键使用同一种日期类型。采用函数索引时也需要检查表达式及其结果类型，`DATE_FORMAT` 生成的字符串和 `DATE` 产生的日期值不能仅凭显示相同就视为同一个索引键。
 
-MySQL 8.0 默认内存临时表引擎是 `TEMPTABLE`（独立于以前老旧的 MEMORY 引擎，支持变长列且不浪费固定行宽），由 `temptable_max_ram` 控制总上限（默认 1GB）。
+若订单按协调世界时保存，而报表按当地自然日结算，日期边界应由结算时区确定。跨夏令时切换的当地一天可能不足或超过二十四小时，不能简单地从起点累加固定秒数来推算下一天的起点。
 
-一旦某个会话的临时表累计超过上限，就会转成 mmap 文件由 `temptable_max_mmap` 控制，继续超限后才落成 InnoDB 磁盘临时表，容量越小越容易触发磁盘写入。
+### 聚合后排序与分页
 
-我们踩过一次坑：有人把 `tmp_table_size` 设成 512M，以为临时表全在内存，结果 MySQL 8.0 里 `TEMPTABLE` 引擎并不受 `tmp_table_size` 管。
+MySQL 8.0 不保证 `GROUP BY` 默认返回有序结果。按用户编号展示时应显式写出 `ORDER BY user_id`。如果执行器已经按用户顺序输出分组，计划可能直接利用该顺序。
 
-落盘依旧发生，白白浪费调参时间。排查时必须同时看 `Created_tmp_disk_tables` 和 `innodb_temp_data_file_path` 的增长曲线，别只盯着单个参数。
+按订单笔数排名时，明细索引没有存储各组的最终计数。即使分组阶段完全利用索引，执行器通常仍需比较各组的聚合结果。排序节点位于聚合节点之上时，参与排名的是分组结果而非全部订单。
 
-## 六、核心参数调优与监控落地
-
-### 6.1 会话缓冲与临时表参数
-
-数据库参数最忌讳只看单会话表现就全局拉满。`sort_buffer_size` 是会话级分配，如果配成 64MB，500 个连接同时排序就会瞬间吃掉 32GB 内存，直接把实例打 OOM。我的建议是保持较小值（如 1MB～2MB），优先靠索引消除排序，只在确实无法消除的少量报表会话里单独 `SET SESSION`。
-
-下面整理了我们经过压测验证的参数基线，作为调优参考：
-
-| 参数名 | MySQL 8.0 默认值 | 生效级别 | 风险提示 | 建议基线 |
-| --- | --- | --- | --- | --- |
-| `groupby_loose_scan` | `on` | 全局/会话 | 关闭会直接退化临时表 | 保持 `on` |
-| `skip_scan` | `on` | 全局/会话 | 低基数索引才划算 | 保持 `on`，按需 Hint |
-| `sort_buffer_size` | `256KB` | 会话 | 属于每连接独占内存 | 1MB~2MB，勿设 64MB+ |
-| `tmp_table_size` | `16MB` | 会话 | 仅与 `max_heap_table_size` 取小值 | 64MB，避免盲目拉大 |
-| `temptable_max_ram` | `1GB` | 全局 | 所有连接共享总池 | 2GB~4GB 按实例规格 |
-| `internal_tmp_mem_storage_engine` | `TEMPTABLE` | 全局 | 不应退回旧 `MEMORY` 引擎 | 保持 `TEMPTABLE` |
-
-### 6.2 性能视图自动巡检
-
-手动敲 `EXPLAIN` 只能发现你已知的慢查询，线上真正可怕的往往是代码里动态拼接出来的隐藏临时表。
-
-我们在巡检脚本里利用 `performance_schema.events_statements_summary_by_digest` 定位高耗时 SQL 指纹，再用 `EXPLAIN FORMAT=JSON` 自动判断是否含 `using_temporary_table` 或 `using_filesort`。
-
-下面这个 Python 脚本还会同步读取处理器扫描计数做二次确认，在发版前和每日巡检时都会跑一遍，发现目标查询退回临时表就直接抛出告警：
-
-```python
-import json
-import pymysql
-
-def check_groupby_plan(sql: str) -> dict:
-    conn = pymysql.connect(host="127.0.0.1", user="ro_user",
-                           password="secret", db="trade",
-                           charset="utf8mb4", autocommit=True)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("EXPLAIN FORMAT=JSON " + sql)
-            raw = json.dumps(json.loads(cur.fetchone()[0]), ensure_ascii=False)
-            cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
-            h = {k: int(v) for k, v in cur.fetchall()}
-            return {"temp": "using_temporary_table" in raw,
-                    "filesort": "using_filesort" in raw,
-                    "rnd_next": h.get("Handler_read_rnd_next", 0)}
-    finally:
-        conn.close()
+```sql
+EXPLAIN ANALYZE
+SELECT user_id, COUNT(*) AS order_cnt
+FROM order_fact
+WHERE status = 1
+GROUP BY user_id
+HAVING COUNT(*) >= 2
+ORDER BY order_cnt DESC, user_id ASC
+LIMIT 10;
 ```
 
-## 七、压测对比与灰度发布验证
+样例中的用户 14 只有一笔订单，在聚合后被 `HAVING` 排除。剩余用户为 11 和 12，结果依次为三笔、两笔。增加用户编号作为第二排序键，可以在订单数相同的情况下确定稳定次序。
 
-### 7.1 压测指标前后对比
+`LIMIT 10` 可以限制返回行数，某些排序实现还能减少保留的候选项，但尚未读取的分组仍有可能进入前十。没有预计算计数时，不能在读到十个用户后就停止统计。
 
-我们把新索引与新 SQL 在脱敏后的 1836 万行测试库上做 40 并发压测，分别采集优化前单列索引与优化后联合覆盖索引的表现。对比结果如下，数据全部来自 5 分钟稳态采样的平均值与 P99：
+## 五、从执行计划定位实际读取成本
 
-| 观测指标 | 优化前（单列索引） | 优化后（联合覆盖索引） | 变化幅度 |
-| --- | --- | --- | --- |
-| P50 响应耗时 | 1.42s | 7.8ms | 下降 99.5% |
-| P99 响应耗时 | 4.83s | 18.4ms | 下降 99.6% |
-| 扫描行数 / 次 | 1835 万 | 142 万 | 下降 92.3% |
-| `Created_tmp_disk_tables` | 12/s | 0/s | 彻底归零 |
-| InnoDB 磁盘临时表写带宽 | 320MB/s | 0MB/s | 磁盘压力消除 |
+### 分清访问与聚合节点
 
-不过要注意，扫描行数从 1835 万降到 142 万，是因为加了 `status = 1` 过滤后只有约 72% 的订单是已支付状态，并且索引覆盖避免了整表回表。更本质的收益是把随机回表变成顺序叶子扫描，CPU 与 IO 抖动同时大幅收窄。
+传统 `EXPLAIN` 的 `key` 表示选用的索引，`type` 描述访问方法。基准查询没有用户编号等值条件，不能仅凭存在用户索引就把访问方法推断成 `ref`。完整索引遍历与按键值查找具有不同的读取范围。
 
-### 7.2 在线加索引与回滚
+`EXPLAIN FORMAT=TREE` 适合按数据流从叶节点向上阅读。先确定读取的是哪个索引区间，再观察过滤发生在哪里，最后检查聚合输入是否经过排序，以及最终结果是否还要再次排序。
 
-线上大表加索引绝不能直接 `ALTER TABLE ADD INDEX` 阻塞业务。我们用 `ALGORITHM=INPLACE, LOCK=NONE` 在低峰期加索引，1836 万行耗时约 6 分 40 秒，期间读写不阻塞，但必须盯紧 innodb 临时排序文件空间与主从延迟。
-
-灰度落地分三步：先在从库执行并对比主从延迟；再把读流量切 10% 到从库并验证 `EXPLAIN` 确实选中新索引；最后把应用层 SQL 推到全量并撤下临时冗余索引。配套的监控告警和回滚校验脚本如下：
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-MYSQL="mysql -h127.0.0.1 -uroot -p${DB_PASS} trade"
-
-# 1. 核对新索引是否已生效
-$MYSQL -e "SHOW INDEX FROM order_fact WHERE Key_name='idx_status_user_created';"
-
-# 2. 复核执行计划不含临时表与排序
-PLAN=$($MYSQL -N -e "EXPLAIN SELECT user_id, MIN(created_at), COUNT(*) \
-  FROM order_fact WHERE status=1 GROUP BY user_id;")
-echo "$PLAN" | grep -q "Using temporary" && { echo "STILL TEMP!"; exit 1; } || true
-
-# 3. 记录回滚 DDL（仅在确认新索引导致写入抖动时使用）
-echo "ROLLBACK: ALTER TABLE order_fact ADD INDEX idx_user (user_id), \
-  DROP INDEX idx_status_user_created, ALGORITHM=INPLACE, LOCK=NONE;"
-```
-
-对应的 Prometheus 告警配置也会同时盯住磁盘临时表和主从延迟，避免单看应用 QPS 掩盖底层风险：
-
-```yaml
-groups:
-  - name: mysql-groupby-guard
-    rules:
-      - alert: MySQLTmpDiskTableHigh
-        expr: rate(mysql_global_status_created_tmp_disk_tables[5m]) > 5
-        for: 3m
-        labels:
-          severity: warning
-        annotations:
-          summary: "MySQL 磁盘临时表创建速率过高，请排查 GROUP BY 索引"
-      - alert: MySQLFilesortSpike
-        expr: rate(mysql_global_status_sort_merge_passes[5m]) > 2
-        for: 2m
-        labels:
-          severity: crit
-        annotations:
-          summary: "多路归并排序激增，sort_buffer_size 溢出"
-```
-
-## 八、六个高频坑与上线前检查清单
-
-### 8.1 六个高频踩坑复盘
-
-在实际优化大表 `GROUP BY` 时，最容易白忙活半天的往往不是 SQL 语法，而是下面六个隐藏细节。每条都对应我们真实踩过的坑：
-
-| 高频坑 | 现象表现 | 根因定位 | 正确做法 |
-| --- | --- | --- | --- |
-| 只看 `Using index` 忽略 `Using temporary` | 以为全走索引却依然极慢 | 覆盖索引没按分组序排列 | 要求 `Extra` 无 temporary 与 filesort |
-| 索引列顺序放反 | 加了索引但执行计划不选 | 等值条件未放最左前缀 | 高频等值过滤列放最左 |
-| `WHERE` 里用了范围或函数 | 松散扫描凭空失效 | 非等值前缀打破分组有序性 | 改写范围条件或补函数索引 |
-| 把 `GROUP BY` 当去重表全量扫 | 高基数随机跳跃反而变慢 | 误判松散扫描绝对优于紧凑扫描 | 对比 `Handler` 与真实基数 |
-| 盲目拉大 `tmp_table_size` | 内存涨了但落盘仍存在 | 8.0 `TEMPTABLE` 不看该值 | 调 `temptable_max_ram` 并查 mmap |
-| 线上高峰期直接加索引 | 磁盘吞吐打满引发抖动 | DDL 构建阶段写入合并放大 IO | 低峰 `LOCK=NONE` 并限速监控 |
-
-### 8.2 上线前检查清单
-
-每次把 `GROUP BY` 优化方案推上生产，逐项打勾确认，能过滤掉九成以上的假优化：
-
-| 检查项 | 验证方法 | 合格标准 |
+| 计划标记 | 可以判断的事实 | 还需单独确认的内容 |
 | --- | --- | --- |
-| 执行计划复核 | 对真实参数跑 `EXPLAIN FORMAT=JSON` | 临时表与 filesort 均消失或可控 |
-| 行扫描量核对 | 读 `Handler_read_rnd_next` 与 `rows_examined` | 相比优化前下降一个数量级 |
-| 参数不越界 | 核对 `sort_buffer_size` 与连接数乘积 | 峰值排序内存不超实例 20% |
-| 函数索引一致性 | 确认 SQL 表达式与 `SHOW INDEX` 相同 | 不存在隐式转换或格式差异 |
-| DDL 与回滚预案 | 预演 `ALGORITHM=INPLACE, LOCK=NONE` | 构建时长与备用回滚命令已记录 |
-| 观测告警生效 | 压测触发磁盘临时表阈值 | 告警能在 3 分钟内送达值班群 |
+| `Using index` | 查询所需列可以从索引取得 | 是否逐条扫描，是否还需要分组临时表 |
+| `Using index for group-by` | 采用了用于分组或去重的索引优化 | 具体扫描方式和实际读取量 |
+| `Using temporary` | 对应查询处理涉及内部临时表 | 临时表用途、大小和存储介质 |
+| `Using filesort` | 需要额外的排序过程 | 排序输入规模以及是否发生外部归并 |
 
-`GROUP BY` 优化本质上是尊重 B+ 树的有序结构，能跳就跳、能覆盖就覆盖，实在跳不过去也要把临时表稳稳留在内存里。把执行计划检查、索引顺序核对与临时表落盘监控做成固定流程，大促前就不必再靠临时救火赌运气。
+使用 JSON 计划时，应在对应查询块内检查 `using_temporary_table` 和 `using_filesort` 的布尔值。仅搜索字段名会把值为 `false` 的节点也算成命中，还可能把子查询的临时表误归到外层分组。
+
+### 估算行数与实际行数
+
+普通 `EXPLAIN` 展示优化器的估算，不能提供一次实际执行的处理器读请求增量。`EXPLAIN ANALYZE` 会真正执行查询并报告迭代器信息，因此大规模实验应在资源可控的测试环境进行。
+
+对照计划时，先找出估算与实际输出相差最大的底层节点。若状态过滤后的实际行数偏离估算，可能与状态分布倾斜有关。若偏差主要出现在聚合输出，则还要检查不同状态下的用户数量是否相近。
+
+迭代器的 `rows` 表示每次循环平均输出的行数。假设某节点显示平均输出二十行、循环五十次，总输出约为一千行。过滤节点只输出合格记录，检查过多少候选行还要看其下方的读取节点。
+
+同样，父节点的耗时通常包含子节点的工作，逐层相加会重复计算。首行耗时与全部结果耗时也有不同含义：需要完整排名的查询可能很晚才返回首行，即使最终只输出少量结果。
+
+### 构造不同密度的数据集
+
+八行样例适合检查语义，难以展示分组密度对计划的影响。以下实验在独立空表中生成十万行数据，保留与明细表相同的索引。两个递归序列都从零开始，各自产生一百个和一千个整数。
+
+```sql
+CREATE TABLE order_probe LIKE order_fact;
+INSERT INTO order_probe (user_id, shop_id, status, amount_cents, created_at)
+WITH RECURSIVE
+  a(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM a WHERE n < 99),
+  b(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM b WHERE n < 999),
+  seq AS (SELECT a.n * 1000 + b.n AS k FROM a CROSS JOIN b)
+SELECT MOD(k, 100) + 1, 7, 1, 500,
+       DATE_ADD('2026-01-01 00:00:00', INTERVAL k SECOND)
+FROM seq;
+ANALYZE TABLE order_probe;
+```
+
+序号从零到九万九千九百九十九，每隔一百条记录重复一次用户编号。因此恰有一百组，每组一千笔。同一用户相邻两笔订单相差一百秒，首尾时间差为九万九千九百秒。
+
+第二组实验可将表名改成 `order_probe_sparse`，把取模基数从一百改为五万，其余条件不变。此时每组只有两笔，首尾相差五万秒。分别替换前述极值查询和计数查询的表名，就能比较四份计划。
+
+每次比较应先固定数据集，只改变是否计算笔数，再固定查询，改变数据分布。若直接比较两组普通查询的客户端耗时，五万行结果的传输和格式化开销会混入索引访问成本。
+
+## 六、临时表资源与索引变更验证
+
+### 临时表容量的约束层次
+
+内部临时表可能保存每个分组的聚合状态，也可能用于物化派生表或其他中间结果。若保存的是分组状态，空间主要取决于组数、键宽和聚合状态宽度，不能直接用订单总行数乘以原表行宽估算。
+
+例如假设每个分组需要六十四字节有效数据，五十万组就需要三千二百万字节，约为 30.5 MiB。实际分配还包括记录结构、索引和内存管理开销，这个计算只表示有效数据的量级。
+
+在本文限定的版本中，使用 TempTable 引擎时，`tmp_table_size` 对单张内存内部临时表设置上限。达到该限制时，相关临时表会转换到磁盘上的 InnoDB。改用 MEMORY 引擎时，限制取该参数与 `max_heap_table_size` 的较小值。
+
+`temptable_max_ram` 管理 TempTable 引擎共享的内存额度，不是每条连接各有一份。线程本地分配块不计入这项限制，因此它也不是整个数据库进程的内存上限。
+
+共享内存额度不足时，TempTable 可以在配置允许的范围内使用内存映射文件。`temptable_max_mmap` 限制这部分空间，设为零时不使用该途径。即使单张表很小，并发查询也可能共同耗尽共享额度。
+
+排序缓冲属于另一类资源。假设有五十个并发排序操作，每个实际分配 4 MiB，则合计 200 MiB。空闲连接并不会仅因建立连接就分配全部排序缓冲，容量评估应依据同时活跃的操作数。
+
+### 会话差值与语句归因
+
+在同一专用连接中，目标查询执行前后各取一次下列状态快照，中间只运行待测语句并完整读取结果。对同名计数器做后值减前值，再与读取节点、排序节点和临时表节点对应。
+
+```sql
+SHOW SESSION STATUS
+WHERE Variable_name IN (
+  'Handler_read_key', 'Handler_read_next', 'Handler_read_rnd_next',
+  'Created_tmp_tables', 'Created_tmp_disk_tables',
+  'Sort_rows', 'Sort_merge_passes'
+);
+```
+
+`Handler_read_next` 反映按键序读取下一条记录的请求，`Handler_read_key` 反映按键读取的请求。两者可以辅助区分连续读取与反复定位，但不能换算为物理页读取次数。
+
+`Handler_read_rnd_next` 反映按数据文件顺序读取下一行的请求，扫描中间表也可能贡献该值。它不能证明每个二级索引项都发生了回表，更不能单独定位哪张表产生了读取。
+
+`Created_tmp_disk_tables` 不统计 TempTable 使用内存映射文件的情况。该值没有增加时，仍需结合临时目录所在文件系统的活动判断磁盘压力。`Sort_merge_passes` 则描述排序归并次数，不表示临时表数量。
+
+状态采集语句本身可能干扰部分计数。连续执行两次快照可以估计空白采样的影响。需要区分同一连接中的多条语句时，还可在启用相应采集的前提下，从性能模式的语句历史中按线程和事件编号核对。
+
+分析长期负载时，可以按库名和语句摘要比较两个采样点的累计执行次数、检查行数及临时表数量。用增量除以同期执行次数，才能区分单次成本增加和调用频率升高。计数重置或摘要被淘汰时应重新建立基准。
+
+### 索引维护与回退边界
+
+联合索引的收益需要与写入成本一起评估。订单从未支付变为已支付时，状态作为前导键发生变化，相关二级索引项需要迁移到另一个键区间。增加日报索引还会引入额外的日期键维护工作。
+
+`ALGORITHM=INPLACE, LOCK=NONE` 表达对建索引方式和并发访问能力的要求，不代表整个过程不需要锁。开始或结束阶段仍可能等待元数据锁，构建期间也需要考虑排序空间、并发写入和复制延迟。
+
+新索引以状态为首列，不能直接替代按用户编号查找全部历史订单的单列索引。评估旧索引是否冗余时，可以在实验环境中先设为不可见，观察其他查询的计划。不可见索引仍会维护，不能据此测算删除后的写入收益。
+
+最终验收应分别记录结果一致性、读取规模和中间结果规模。首尾极值查询关注是否跳过组内记录；精确计数查询关注能否按组连续读取；短时间窗口查询则应比较减少的输入行数是否足以抵消临时表开销。

@@ -1,450 +1,365 @@
 # MySQL ProxySQL 路由实战：连接复用、查询缓存与熔断规则
 
-> 大促前把订单库切到 ProxySQL 后，主库瞬间连接数从 1,800 压到 220，但第二周就因一条无索引慢 SQL 在从库扫了 400 万行，复制延迟冲到 42 秒差点引发全站 502。
->
-> 这篇复盘我不讲抽象概念，只把生产环境里连接池复用、读写分流、查询缓存与三级熔断的踩坑过程、真实参数和落地脚本完整摊开，方便你直接对照上线。
+订单刚完成支付，详情页需要读取已提交的状态，商品分类菜单却可以短时显示旧名称。两条查询都以 `SELECT` 开头，路由条件却完全不同。前者需要明确读取位置，后者才适合讨论副本和结果缓存。
 
-## 一、为什么放弃直连改用代理层
+判断一次查询的去向，需要分别回答三个问题：规则选择了哪个主机组，代理是否真的向数据库发送了语句，返回的数据来自哪个版本。只看规则命中次数，无法区分缓存命中与副本读取。
 
-去年双十一预演前，我们的订单微服务大约 60 个 Pod 全部直连 MySQL 一主两从。平时连接数稳定在 400 左右，看似风平浪静。
+以下实验假设使用独立的 ProxySQL 2.6 实例和 MySQL 8.0 异步复制环境。地址、组号、账号、业务数据、负载、容量和时间阈值均为假设示例，计算结果用于说明验证方法，不代表生产测量值或推荐配置。
 
-但压测一开跑就出事了：扩容脚本一口气拉起 40 个实例，每个实例的连接池初始化 45 条连接，短连接鉴权瞬间把主库 CPU 顶到 98%，业务端接连报 `Too many connections`。
+## 从读取语义确定路由边界
 
-那次事故之后我意识到，问题不在某个参数没调好，而是应用直连数据库缺少统一的流量治理层。所有故障摘除、读写切流、限流降级都要改应用配置再重启，时间窗口根本来不及。
+### 区分数据新鲜度要求
 
-### 1.1 直连模式的隐性代价
+支付回调在主库提交后，复制线程还需要传输和应用日志。即使副本可以正常建立连接，也可能尚未应用对应事务。此时按订单编号查询，结果可能是旧状态，也可能是空集。
 
-直连架构的第一个隐性成本是连接资源成倍放大。60 个服务实例各自维持独立连接池，即便单条查询只耗时 2ms，空闲连接依然长期占着 MySQL 线程槽位，总连接数轻易突破 3,000。
+订单详情采用独立的主库访问路径。提交成功后，在同一写主库开启新的自动提交读取，避免沿用早先事务建立的一致性快照。若已经发生主库切换，还需要确认新主库包含目标提交。
 
-第二个代价是故障感知滞后。某台从库网卡抖动时，应用只有等读取超时才会报错重试，重试流量砸向主库，很容易把小故障放大成雪崩。
+商品分类名称属于另一种读取约定。只要业务允许展示旧名称，就可以把查询发往副本；若允许的时间还足以覆盖缓存驻留时间，才考虑叠加结果缓存。读取频率本身不能决定缓存资格。
 
-第三个代价是缺少统一灰度抓手。想验证某条新 SQL 能不能走缓存、能不能回主库，只能改业务代码或切配置中心，回滚成本极高。
+| 请求类型 | 读取条件 | 路由选择 | 验证依据 |
+| --- | --- | --- | --- |
+| 支付后核对订单 | 包含刚提交的修改 | 写组，不缓存 | 对照提交后的状态和版本 |
+| 库存锁定读取 | 锁与更新处于同一事务 | 写组，不缓存 | 并发更新等待同一行锁 |
+| 分类菜单 | 允许有限时间的旧值 | 读组，可缓存 | 记录版本变化与缓存计数 |
+| 历史导出 | 能容忍延迟但结果集大 | 独立资源池，不缓存 | 检查执行计划和并发上限 |
 
-### 1.2 四类方案横向对比
+### 明确代理与数据库分工
 
-为了选型，我把当时团队考虑过的四类方案放在同一张表里，按压测和灰度成本逐项打分。
+应用连接池管理客户端连接的创建和回收。代理在前端会话与后端连接之间增加调度层，允许多个会话在不同时间使用同一条数据库连接。后端正在执行的语句仍然需要数据库线程、内存和存储资源。
 
-| 方案 | 协议解析能力 | 连接复用 | 规则热加载 | 运维复杂度 | 适用场景 |
-| --- | --- | --- | --- | --- | --- |
-| 应用直连 + SDK | 强（业务可控） | 部分 | 慢（需发版） | 低 | 小规模单库服务 |
-| HAProxy TCP 转发 | 无 | 无 | 较弱 | 中 | 纯四层负载均衡 |
-| MySQL Router | 弱（路由级） | 无 | 中 | 中 | InnoDB Cluster 官方链路 |
-| ProxySQL 七层代理 | 强（SQL 解析） | 强（multiplexing） | 快（Admin 热改） | 中高 | 读写分离、缓存、熔断治理 |
-
-HAProxy 胜在稳定但看不见 SQL，只能按端口分流；MySQL Router 虽然能识别读写，却不支持连接多路复用和查询结果缓存；ProxySQL 则把协议解析、连接复用、缓存和规则熔断都揉进了同一层。
-
-### 1.3 我最终确定的边界
-
-我最终给 ProxySQL 定的边界很克制：它只做流量转发、读写分流、短时结果缓存和故障熔断，不做跨库分片，也不替代业务层的分布式事务。
-
-所有主从切换仍由 DBA 的 MHA 流程完成，ProxySQL 通过 `read_only` 探测自动跟随角色变化。这样职责清晰，出问题时也能快速定位是路由层还是存储层。
-
-## 二、ProxySQL 流量路径与核心表
-
-很多人第一次配 ProxySQL 容易把前端端口和管理端口搞混：业务流量走 6030/6031，而所有配置变更必须走 6032 的 Admin 接口。
-
-真正把流量去向讲清楚，比背表结构有用得多。下图是我线上实际部署的流量路径，包含主从分流、缓存命中和池饱和熔断三条分支。
-
-### 2.1 请求流转的四层结构
+组内权重决定合格节点之间的相对选择机会。写组的权重再高，也不会为读组建立跨组回退路径。以下实验刻意把主库排除在读组之外，便于检查读组耗尽后的错误处理。
 
 ```mermaid
 flowchart TD
-    C["业务服务连接池"] --> P["ProxySQL 前端 6030"]
-    P --> Q["SQL 解析与规则引擎"]
-    Q -->|"写 / FOR UPDATE / Hint"| H0["Hostgroup 0 主库"]
-    Q -->|"命中缓存"| CA["本地 Query Cache"]
-    CA -->|"直接返回结果集"| C
-    Q -->|"普通只读且延迟达标"| H1["Hostgroup 1 从库池"]
-    Q -->|"池饱和或延迟超限"| CB["熔断判定器"]
-    CB -->|"降级只读回主"| H0
-    CB -->|"摘除异常节点"| H2["Hostgroup 2 隔离池"]
-    HC["Health Checker"] -->|"Ping / Lag 探测"| H0
-    HC -->|"Ping / Lag 探测"| H1
-    HC -->|"连续失败移入"| H2
+    A["应用连接池"] --> B["ProxySQL 业务接口"]
+    B --> C{"独立只读账号且文本匹配？"}
+    C -->|否| W["默认写组 10"]
+    C -->|是| D{"本地缓存命中？"}
+    D -->|是| R["返回结果"]
+    D -->|否| E{"读组 20 有可用连接？"}
+    E -->|是| S["副本执行查询"]
+    S --> F["按规则存储合格结果"] --> R
+    E -->|否| T["等待连接或返回错误"]
+    W --> M["主库执行查询"] --> R
 ```
 
-请求进入前端后先经过规则引擎，按 `rule_id` 从小到大匹配，命中即执行对应 `destination_hostgroup`。
+图中只描述实验账号的单条文本查询。业务接口通常使用 `6033`，管理接口通常使用 `6032`。实际监听地址以实例配置为准，管理接口只允许从受控管理网络访问。
 
-匹配前若规则启用了 `cache_ttl` 且缓存未过期，ProxySQL 会直接吐出内存结果集，连后端连接都不用借，这是大促读多写少场景最省资源的一环。
+代理可以依据配置选择后端，但不能完成日志补齐、旧主隔离或新主选举。实验采用静态主机组，不配置自动角色跟踪。数据库角色一旦发生变化，原有静态映射就需要重新核验。
 
-### 2.2 内存表与持久化区别
+## 搭建可重复验证的测试环境
 
-ProxySQL 的配置管理分三套作用域：内存表（`mysql_*`）、运行时层（`runtime_mysql_*`）和磁盘文件（`proxysql.db`）。
+### 准备数据与连接身份
 
-新手最常犯的错是直接 `UPDATE mysql_query_rules` 后就以为配置生效了。其实新连接或已连接会话仍读运行时表，必须执行 `LOAD MYSQL QUERY RULES TO RUNTIME`。
+假设主库地址为 `192.0.2.11`，两个副本分别为 `192.0.2.12` 和 `192.0.2.13`。这些文档示例地址需要替换为隔离环境的实际地址。复制链路应已建立，且包含实验数据库。
 
-如果只 `LOAD` 不 `SAVE ... TO DISK`，ProxySQL 进程重启后所有热改配置都会蒸发，回到上一次持久化的旧规则，线上直接乱路由。
-
-### 2.3 核心启动配置示例
-
-线上基础变量统一放在配置文件里，避免每次扩容靠手敲命令。下面是我现网 4C8G 节点使用的精简配置：
-
-```ini
-[mysql_variables]
-threads = 8
-interfaces = 0.0.0.0:6030;0.0.0.0:6031
-default_hostgroup = 1
-max_connections = 4000
-max_transaction_time = 15000
-query_cache_size = 128M
-query_cache_stores_empty_result = false
-ping_interval_server_msec = 3000
-ping_timeout_server = 800
-
-[admin_variables]
-admin_credentials = "admin:Pr0xyPass!2026"
-admin_interfaces = 127.0.0.1:6032
-stats_mysql_processlist = true
-```
-
-`threads` 我最初按核数配了 4，压测到 18k QPS 时 CPU 单核打满且延迟毛刺明显，调到 8 后 P99 从 21ms 回落到 7ms。
-
-`max_transaction_time` 设为 15 秒是为了拦住失控的大事务，超过阈值直接断掉对应后端连接，防止一条慢事务把整个连接池拖死。
-
-## 三、后端连接池复用与并发调优
-
-代理层最大的价值是连接多路复用：前端 60 个业务实例的几千条客户端连接，落到后端 MySQL 往往只需要几百条长连接。
-
-但要吃满复用收益，必须同时算清用户侧上限、后端服务器上限和真实并发度，三者任意一项短板都会让连接频繁断开重连。
-
-### 3.1 多路复用如何工作
-
-当客户端连接处于 `autocommit=1` 且没有显式事务时，ProxySQL 只在执行 SQL 的毫秒级时间内向后端借一条连接，执行完立刻归还池中。
-
-一旦客户端开启显式事务，`transaction_persistent=1` 会把这个会话与后端连接绑定，直到 `COMMIT` 或 `ROLLBACK` 才释放，保证事务内语句绝不漂移到不同服务器。
-
-正是这个机制救了我们：普通查询复用率能从 2.1 倍拉升到 18.6 倍，但长事务若没被限制，就会独占连接从而拖垮池子。
-
-### 3.2 后端分片连接上限计算
-
-早期我把 `mysql_servers.max_connections` 统一设成 1000，结果遇到一次异常流量风暴，从库瞬间被打满到 720 条，导致主库的写连接反而在池里抢不到槽位。
-
-后来我按公式反推：单机从库安全连接上限 = `max_connections(2000) × 0.6 - 应用直连保留(300)`，大约 800 条，再按单从库承载 60% 读流量分摊给两台从库，单台设 800。
-
-主库必须严格收紧，只留 240 条给 ProxySQL 写路由，防住代理层把主库直接压垮。下面是对应的后端配置：
+在主库使用具备建库权限的连接执行以下初始化语句。实验使用全新的数据库，避免覆盖已有表。分类表采用整数主键，版本字段用于区分旧结果与新结果，避免仅凭显示名称判断复制进度。
 
 ```sql
-INSERT INTO mysql_replication_hostgroups
-  (writer_hostgroup, reader_hostgroup, check_type, comment)
-VALUES (0, 1, 'read_only', '主库写组与从库读组');
-
-INSERT INTO mysql_servers
-  (hostgroup_id, hostname, port, weight, max_connections,
-   max_replication_lag, max_latency_ms, compression, status)
-VALUES
-  (0, '10.20.3.11', 3306, 900, 240, 15, 80, 1, 'ONLINE'),
-  (1, '10.20.3.12', 3306, 1000, 800, 15, 80, 1, 'ONLINE'),
-  (1, '10.20.3.13', 3306, 1000, 800, 15, 80, 1, 'ONLINE');
-
-LOAD MYSQL SERVERS TO RUNTIME;
-SAVE MYSQL SERVERS TO DISK;
+CREATE DATABASE route_lab;
+USE route_lab;
+CREATE TABLE category (
+  id INT PRIMARY KEY,
+  label VARCHAR(40) NOT NULL,
+  rev INT NOT NULL
+) ENGINE=InnoDB;
+INSERT INTO category VALUES (7, 'Books', 1), (8, 'Music', 1);
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  state VARCHAR(20) NOT NULL,
+  rev INT NOT NULL
+) ENGINE=InnoDB;
+INSERT INTO orders VALUES (101, 'pending', 1);
 ```
 
-这里主库 `weight` 故意给 900 而非 0，是为了在极端情况下所有从库都被摘除时，仍允许降级策略把只读流量平滑兜到主库。
+直接连接每台后端，查询 `SELECT @@server_uuid, @@read_only` 并记录地址与实例标识。再检查两张表的初始内容。副本缺表或记录不一致时，先处理复制过滤和复制错误，暂不启用分流。
 
-启用 `compression=1` 后，跨机房写流量带宽下降了 31%，代价是单查询多出约 1.4ms 解压缩开销，对于内网千兆链路仍是划算的。
+在数据库端预先建立 `order_app` 和 `menu_ro`。前者只需订单表的查询和更新权限，后者只需分类表的查询权限。分类内容的更新另用实验维护账号完成，不向菜单账号授予写权限。
 
-### 3.3 参数取值与压测结论
+监控账号独立配置在代理的监控变量中，需要能够从代理地址建立连接并读取复制状态。授予对应版本所需的 `REPLICATION CLIENT` 等权限后，检查监控日志是否出现认证或权限错误。
 
-连接用户配置同样要联动，下面是我线上订单业务账号的最终配置，并把只读审计账号设为 `fast_forward=1` 跳过复杂规则解析：
+### 区分配置的生效阶段
+
+下列管理语句假设相关主机组、账号和规则编号尚未使用，且没有既有规则、集群同步或外部调度器改变实验配置。执行前应核对管理库中的表结构和变量名称，避免把不同版本的字段混用。
+
+| 配置位置 | 主要用途 | 验证方法 |
+| --- | --- | --- |
+| 管理库内存表 | 暂存编辑结果 | 查询 `mysql_servers` 等表 |
+| 运行时表 | 观察已加载的配置 | 查询 `runtime_mysql_servers` 等表 |
+| 磁盘数据库 | 提供常规重启时的配置 | 对照 `disk.mysql_servers` 等表 |
+| 启动配置文件 | 初始化及指定启动选项 | 核对启动参数与数据目录 |
+
+修改内存表后，按配置类别执行 `LOAD ... TO RUNTIME`。加载的范围是对应模块，不限于刚编辑的记录。因此，同一模块内尚未审核的变更也可能一起进入运行时。
+
+验证通过后再执行对应的 `SAVE ... TO DISK`。保存操作以管理库内存配置为来源，不能代替运行时检查。已有磁盘数据库时，常规重启也不能视为重新导入全部启动配置文件。
+
+## 按后端实例计算连接预算
+
+### 从并发占用推导容量
+
+假设应用有 40 个实例，每个连接池上限为 25，理论前端连接上限为 1000。池按需建立连接时，实际数量可能低于上限。前端连接数既不等于同时执行的查询数，也不等于数据库需要保留的连接数。
+
+在稳定负载下，平均忙连接数可以用每秒借用次数乘以平均借用时长估算。假设每秒借用 2000 次，每次占用 8 毫秒，平均占用约为 16 条连接。缓存命中不产生后端借用，应从到达率中扣除。
+
+若事务在语句之间等待外部调用，借用时长需要包含等待间隔。假设另有每秒 20 个独立事务，平均占用 2 秒，则这部分平均还需要 40 条连接。合并估算前应排除重复计数。
+
+平均值不能覆盖突发并发。容量验证还要模拟副本退出、缓存集中失效和连接池同时预热，分别记录连接等待时间及请求尾延迟。只有数据库仍有处理余量时，提高连接上限才可能缩短排队。
+
+### 分配每台服务器的配额
+
+假设每台数据库允许 300 条连接，给监控、维护、直连和突发需求合计保留 100 条。若未来有两个代理实例同时访问同一台数据库，均分后每个代理对该库的预算为 `(300 - 100) / 2 = 100` 条。
+
+实验只启动其中一个代理，仍按每台后端 100 条配置。若同一后端同时出现在多个主机组，还要合并计算各组连接上限。不同物理副本的配额不能用于抵扣主库的连接消耗。
+
+```sql
+INSERT INTO mysql_servers
+  (hostgroup_id, hostname, port, weight, max_connections,
+   max_replication_lag, status)
+VALUES
+  (10, '192.0.2.11', 3306, 1, 100, 0, 'ONLINE'),
+  (20, '192.0.2.12', 3306, 1, 100, 5, 'ONLINE'),
+  (20, '192.0.2.13', 3306, 1, 100, 5, 'ONLINE');
+LOAD MYSQL SERVERS TO RUNTIME;
+SELECT hostgroup_id, hostname, port, status,
+       max_connections, max_replication_lag
+FROM runtime_mysql_servers ORDER BY hostgroup_id, hostname;
+```
+
+`max_replication_lag` 是服务器记录上的秒级阈值。写组示例中的零表示不按复制延迟排除此记录。读组中的正值需要配合有效的复制监控，不能直接换算为某次查询的数据年龄。
+
+### 区分会话绑定与复用
+
+在管理接口登记业务账号。示例中的口令字符串是占位符，执行前通过受控凭据流程替换，确保后端认证信息匹配。实验连接统一选择 `route_lab`，并使用相同字符集和会话设置。
 
 ```sql
 INSERT INTO mysql_users
-  (username, password, active, default_hostgroup,
-   max_connections, transaction_persistent,
-   fast_forward, backend, use_ssl)
+  (username, password, default_hostgroup, default_schema,
+   transaction_persistent, fast_forward, max_connections, active)
 VALUES
-  ('app_order', 'Ord#Read2026!', 1, 1, 500, 1, 0, 1, 0),
-  ('app_audit', 'Aud#Ro2026!',   1, 1, 120, 1, 1, 1, 0);
-
+  ('order_app', '<ORDER_SECRET>', 10, 'route_lab', 1, 0, 800, 1),
+  ('menu_ro', '<MENU_SECRET>', 10, 'route_lab', 1, 0, 200, 1);
 LOAD MYSQL USERS TO RUNTIME;
-SAVE MYSQL USERS TO DISK;
-
-SELECT username, default_hostgroup, max_connections,
-       transaction_persistent, fast_forward
-FROM mysql_active_users;
+SELECT username, default_hostgroup, transaction_persistent,
+       fast_forward, max_connections
+FROM runtime_mysql_users WHERE username IN ('order_app','menu_ro');
 ```
 
-下面这张表记录了核心参数从默认值调到线上值的原因，每次扩容新环境我都会照此逐项核对：
+账号的 `max_connections` 约束前端接入，服务器记录的同名字段约束后端池。还应检查全局 `mysql-max_connections` 和 `mysql-multiplexing`，避免把前端拒绝连接误判为后端缺少空闲连接。
 
-| 参数项 | 官方默认 | 我线上取值 | 调整原因 |
-| --- | --- | --- | --- |
-| `mysql-threads` | 4 | 8 | 4C8G 节点在 18k QPS 下避免单核毛刺 |
-| `mysql-max_connections` | 2048 | 4000 | 支撑 60 Pod 高峰短连接建立 |
-| `mysql-servers.max_connections`（主） | 1000 | 240 | 硬性保护主库，防代理压垮 |
-| `mysql-users.max_connections` | 10000 | 500 | 单业务账号连接配额隔离 |
-| `mysql-max_transaction_time` | 0 | 15000 | 自动掐断超过 15 秒的失控事务 |
-| `mysql-query_cache_size` | 0 | 128M | 开启缓存但限制上限，防内存膨胀 |
+多路复用的前提是后端连接可以安全地交给下一次请求。活动事务会占用后端连接，临时表、会话变量等状态也可能限制复用。仅凭 `autocommit=1` 不能断定语句执行后一定归还连接。
 
-压测结论显示，在 20k QPS、读写比 8:2 的混合负载下，后端主库连接峰值稳定在 186 条，从库峰值 642 条，代理节点 CPU 维持在 54% 左右，留有足够安全余量。
+`transaction_persistent=1` 用于让已经开始的事务保持在对应主机组。事务持续期间的后端连接占用与主机组选择是不同问题。开启事务持久性不会缩短事务时间，也不会消除锁等待。
 
-## 四、读写分离与查询路由的分流
+验证时可建立一批订单连接，先执行自动提交查询并保持客户端空闲，再在相同连接中开启事务并读取订单。比较两轮的 `ConnUsed`，结束事务后继续观察。池中保留的空闲连接应计入 `ConnFree`，不应计为忙连接。
 
-读写分离最怕两类事故：一是把带了行锁或强一致要求的查询误判到从库，二是写语句里因为拼写或注释绕过了写规则直接打到从库报只读错。
+## 用精确规则隔离可缓存读取
 
-我的原则是白名单放行只读、黑名单强制回主，绝不靠模糊正则猜业务语义。所有规则都带清晰注释，方便故障时按 `rule_id` 定位。
+### 限定允许分流的语句
 
-### 4.1 路由优先级设计
+两个账号的默认组都设为写组。订单账号无需匹配写操作关键字，普通读取、锁定读取和更新均沿默认路径执行。菜单账号只允许约定格式的单条文本查询进入读组，未匹配语句仍受数据库权限约束。
 
-规则顺序我固定为四步：先拦 `FOR UPDATE` 与显式主库 Hint，再拦写操作，接着匹配允许缓存的字典类只读，最后默认将普通 `SELECT` 送往从库，其他未识别语句兜底回主。
-
-这种顺序能保证强一致读永远优先于读分流，哪怕后续有人加了缓存规则，也不会覆盖已锁定的行读请求。
-
-下面是我现网落盘的路由规则脚本：
+在管理接口检查 `runtime_global_variables` 中的 `mysql-query_cache_size_MB`，确认缓存容量为正。若需要调整，先修改 `global_variables` 的对应记录，再加载 `MYSQL VARIABLES` 模块并复核运行值。
 
 ```sql
-DELETE FROM mysql_query_rules WHERE rule_id BETWEEN 10 AND 50;
-
 INSERT INTO mysql_query_rules
-  (rule_id, active, match_digest, match_pattern, destination_hostgroup,
-   apply, cache_ttl, timeout, multiplex, comment)
+  (rule_id, active, username, schemaname, match_pattern,
+   re_modifiers, destination_hostgroup, cache_ttl, timeout, apply)
 VALUES
-  (10, 1, '^SELECT.*FOR UPDATE', NULL, 0, 1, 0, 5000, 0, '强一致行锁回主'),
-  (15, 1, NULL, '^/\\*route:master\\*/', 0, 1, 0, 5000, 0, '强制主库提示'),
-  (20, 1, '^INSERT|^UPDATE|^DELETE', NULL, 0, 1, 0, 15000, 1, '写请求走主'),
-  (30, 1, '^SELECT.*FROM t_dict_', NULL, 1, 1, 60, 2000, 1, '字典缓存60秒'),
-  (40, 1, '^SELECT', NULL, 1, 1, 0, 5000, 1, '普通只读分流从库'),
-  (50, 1, NULL, NULL, 0, 0, 0, 15000, 0, '兜底回主库');
-
+  (100, 1, 'menu_ro', 'route_lab',
+   '^SELECT label, rev FROM category WHERE id = [0-9]+;?$',
+   'CASELESS', 20, 10000, 1500, 1);
 LOAD MYSQL QUERY RULES TO RUNTIME;
-SAVE MYSQL QUERY RULES TO DISK;
+SELECT rule_id, username, schemaname, match_pattern,
+       destination_hostgroup, cache_ttl, timeout, apply
+FROM runtime_mysql_query_rules WHERE rule_id = 100;
 ```
 
-注意规则 10 中 `multiplex=0`，因为任何带 `FOR UPDATE` 的语句都必须独占后端会话，不能随意复用。
+`match_pattern` 按查询文本匹配。表达式限定投影列、表名和整数条件，允许结尾出现分号，不接受额外的锁定子句。`CASELESS` 表示忽略大小写，实验客户端仍固定使用相同的表名拼写。
 
-### 4.2 强一致读的兜底方案
+规则按编号顺序在适用的标志链中处理。`apply=1` 表示命中后结束规则处理。若已有更早的终止规则，新增规则可能没有命中机会。排查时应查看完整运行时规则链，而非仅确认目标编号存在。
 
-上线第二周遇到一个经典 bug：用户支付成功后前端立刻查订单详情，当时从库延迟 260ms，查询落到了老数据，页面显示“订单不存在”，客诉瞬间涌进来。
+规则中的 `cache_ttl` 和 `timeout` 都以毫秒计。示例缓存期为 10 秒，查询超时为 1.5 秒。查询超时不能替代应用的端到端截止时间，建立连接、等待后端和网络传输也会消耗请求预算。
 
-我们没有靠盲目缩短从库延迟阈值硬扛，而是在业务层约定：支付回调后的首个查询统一在 SQL 前加注释 `/*route:master*/`。
+### 核对正例与反例路径
 
-配合规则 15 的 `match_pattern`，这类查询精准回主，其余 98% 的列表浏览继续走从库。上线后同类客诉从日均 14 单降为零。
+使用 `menu_ro` 从业务接口发送以下文本，每条语句单独执行，保持自动提交。实验不使用服务端预处理协议，不开启多语句执行。客户端如会改写空格或添加注释，需要先核查实际发送的文本。
 
-### 4.3 规则加载与验证命令
-
-每次改完规则，我都会用只读账号在 ProxySQL 管理端口查一遍命中的 digest 和路由结果，确认没有错配。日常排查常用下面这段命令：
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-ADMIN="mysql -h127.0.0.1 -P6032 -uadmin -pPr0xyPass!2026 --protocol=tcp"
-
-# 查看各后端连接池实时使用率
-$ADMIN -e "
-SELECT hostgroup_id, srv_host, status,
-       ConnUsed, ConnFree, MaxConn,
-       ROUND(ConnUsed/NullIf(MaxConn,0)*100, 1) AS used_pct
-FROM stats_mysql_connection_pool ORDER BY hostgroup_id;"
-
-# 抽查 Top 5 耗时 SQL 模板
-$ADMIN -e "
-SELECT digest_text, count_star, sum_time/1000 AS total_ms,
-       max_time/1000 AS max_ms
-FROM stats_mysql_query_digest ORDER BY sum_time DESC LIMIT 5;"
+```sql
+SELECT label, rev FROM category WHERE id = 7;
+SELECT label, rev FROM category WHERE id = 7;
+SELECT label, rev FROM category WHERE id = 8;
+SELECT rev, label FROM category WHERE id = 7;
 ```
 
-我一般会连续观察三天规则命中分布，确认写回主占比约 4.1%，普通只读命中从库 93.4%，其余 2.5% 为管理或建连探活流量。
+在空缓存条件下，首条查询应访问某个副本。紧接着的相同查询具备命中条件。更换编号后应返回另一条记录，交换投影列顺序后则不匹配规则，应通过默认写组执行。
 
-## 五、查询缓存开启条件与失效机制
+交换列顺序的反例还揭示了主库容量风险。应用升级若改变查询生成格式，原本发往副本的流量可能集中到主库。发布前应对比新旧客户端的规则命中增量和写组查询增量。
 
-ProxySQL 的查询缓存按 SQL digest 归一化匹配，参数替换后的同一模板共享缓存，对配置类、字典类高频读效果极好。
+菜单账号限定用于无事务的公开分类读取，不执行显式事务，也不依赖会话私有数据。事务持久性不是缓存隔离策略。需要快照一致性的请求应使用不匹配缓存规则的独立账号。
 
-但它绝不是打开就能省事的功能。我们上线第一周就吃了大亏：把 `SELECT` 默认设了 30 秒缓存，结果带 `NOW()` 的实时统计一直返回旧值，运营一度以为监控系统坏掉了。
+### 验证锁定读取和提交
 
-### 5.1 缓存命中的前置条件
+使用 `order_app` 在业务接口执行以下事务。锁定读取完成后暂停发送后续语句，另开订单连接尝试更新同一行。第二条连接也应显式开启事务，方便在获得锁后回滚测试更新。
 
-一条查询能进缓存，必须同时满足：规则显式设置 `cache_ttl > 0`、查询本身不包含非确定性函数（如 `NOW()`、`RAND()`、`UUID()`）、且结果集未触发容量淘汰。
-
-另外 `query_cache_stores_empty_result` 我明确设为 `false`。空结果集缓存会掩盖刚写入的数据，缓存空结果 60 秒带来的雪崩式脏读远比省几次查询严重。
-
-### 5.2 分业务设置缓存周期
-
-我把缓存策略按数据新鲜度分了三档：极少变更的类目与字典表缓存 60 秒，秒杀详情页缓存 5 秒，订单、库存、余额等高实时表彻底关闭缓存。
-
-提醒一句，缓存规则必须按 SQL 的 digest 精准列出，不要笼统写 `^SELECT` 带 `cache_ttl`，否则报表的全表扫描结果也会被硬塞进内存。
-
-### 5.3 一次 OOM 事故的教训
-
-大促前测试时，报表服务并发拉取 12 张宽表，单结果集平均 8MB，短时间内把 `query_cache_size` 从初始的 512M 顶爆，ProxySQL 进程常驻内存涨到 6.4GB，最终触发节点 OOMKill。
-
-复盘结论很直接：缓存只给可预期的小结果集，默认上限压到 128M，同时结合 `stats_mysql_query_digest` 监控缓存命中率与内存占用。
-
-下面这段 Python 巡检脚本每 15 秒跑一次，发现后端池使用率超过 85% 就立刻告警，避免缓存与连接问题在下一次故障里叠加：
-
-```python
-import subprocess
-
-SQL = """
-SELECT hostgroup_id, srv_host, ConnUsed, MaxConn
-FROM stats_mysql_connection_pool
-WHERE status='ONLINE';
-"""
-
-def check_pool(threshold=0.85):
-    out = subprocess.check_output([
-        "mysql", "-h127.0.0.1", "-P6032", "-uadmin",
-        "-pPr0xyPass!2026", "--batch", "--skip-column-names", "-e", SQL
-    ], text=True)
-    hot = []
-    for row in out.strip().splitlines():
-        hg, host, used, maxc = row.split("\t")
-        used, maxc = int(used), int(maxc)
-        ratio = used / maxc if maxc else 1.0
-        if ratio >= threshold:
-            hot.append((hg, host, used, maxc))
-    return hot
-
-if __name__ == "__main__":
-    for item in check_pool():
-        print("POOL_HOT", item)
+```sql
+START TRANSACTION;
+SELECT state, rev FROM orders WHERE id = 101 FOR UPDATE;
+UPDATE orders SET state = 'paid', rev = rev + 1
+WHERE id = 101 AND state = 'pending';
+COMMIT;
+SELECT state, rev FROM orders WHERE id = 101;
 ```
 
-## 六、健康检查与熔断隔离规则实践
+并发连接可执行 `UPDATE orders SET rev = rev + 1 WHERE id = 101`。在锁等待超时前提交首个事务，待并发更新返回后立即回滚并发事务。再用新的自动提交查询核对订单状态。
 
-代理层不带熔断，就像给高速公路加收费站却不装限速牌，一旦后端有节点变慢，所有连接都会排队卡死。
+从给定初始记录推导，首个条件更新应影响一行，最终状态应为 `paid`，版本应为 2。重复运行前需要恢复初始状态，否则条件更新影响零行属于预期行为，不能据此判定路由失败。
 
-我在生产环境用三层熔断兜底：复制延迟熔断、实例故障摘除、连接池饱和降级。三者的判定周期和动作各不相同，必须分层配置。
+## 通过版本变化验证缓存语义
 
-### 6.1 三级熔断的触发阈值
+### 分离查询摘要与结果键
 
-第一层是复制延迟熔断，`max_replication_lag` 设为 15 秒，Health Checker 每 3 秒上报一次 `Seconds_Behind_Master`，超限即自动把该从库标为 `SHUNNED`。
+查询摘要会把许多不同常量归并到同一种模板，适合统计一类语句的频次和耗时。结果缓存则需要区分具体请求。相同摘要下的分类编号不同，返回内容也不同，不能按摘要直接共享结果。
 
-第二层是实例健康熔断，`max_latency_ms=80`，连续 3 次 Ping 超时或建连失败，节点进入离线状态，避免继续往坏节点派发新事务。
+ProxySQL 的结果缓存键与查询文本、用户名和当前数据库等信息有关。即便两条语句都满足同一条正则表达式，文本差异也可能形成不同缓存项。规则匹配时忽略大小写，不等于结果缓存会折叠大小写。
 
-第三层是连接池饱和保护，池利用率持续 30 秒超过 90% 时，通过告警联动规则把新增只读评分流降级回主库，同时冻结慢规则入口。
+对于依赖当前时间、随机值、会话变量或动态权限的查询，不能假设代理能自动识别全部变化来源。缓存候选应限制为结果稳定、访问范围明确、返回行数和列宽可控的语句。
 
-### 6.2 软摘除与硬摘除的选择
+空结果也可能进入缓存。若先查询不存在的编号，再插入对应记录，旧空集可能继续返回。可检查 `mysql-query_cache_stores_empty_result` 及版本支持的规则级设置，并单独验证新增记录的可见时间。
 
-ProxySQL 的离线状态分 `OFFLINE_SOFT` 和 `OFFLINE_HARD`。前者在活跃事务执行完后才切断，后者立即踢断连接。
+### 排除复制延迟的干扰
 
-平时网络抖动和复制延迟我都用 `OFFLINE_SOFT`，保证事务完整性；只有遇到磁盘满、服务器卡死这种彻底不可用的节点，才手动或脚本切 `OFFLINE_HARD`。
+先等待已有缓存过期，使用菜单账号读取编号 7 并记录版本与时间。随后通过维护连接在主库执行 `UPDATE route_lab.category SET label = 'Reading', rev = rev + 1 WHERE id = 7`，确认事务已提交。
 
-我们曾有一次误把主库设为硬摘除，结果正在提交的 37 笔支付事务直接回滚。后来我把硬摘除操作全部收口到应急工单脚本，并加了二次确认。
+绕过代理分别直查两个副本，记录首次读到新版本的时间。在两个副本都已更新、原缓存尚未过期的条件下，向原代理再次发送完全相同的菜单查询，并对照缓存命中计数。
 
-### 6.3 半开探测与自动回流
+若代理返回旧版本且缓存命中增加，旧值可以归因于缓存。若副本尚未追平，旧值仍可能来自后端。若核对副本耗时超过缓存期，本轮实验无法区分两种来源，应重建条件再测。
 
-节点被摘除后最怕“恢复即回流”：刚恢复的从库还没追平延迟或缓存冰凉，瞬间接回全部流量再次被打挂。
+缓存到期后重新发送相同查询，检查后端查询计数是否增加，并核对新版本。普通表更新不会按记录主动清除代理中的相关缓存项。多个代理进程也可能在不同时间写入缓存，观察时应固定入口。
 
-我的做法是先由巡检任务每 10 秒发 `SELECT 1` 探活，连续 5 次耗时低于 20ms、且复制延迟低于 3 秒后，才把状态从 `SHUNNED` 切回 `ONLINE`。
+### 估算旧值的持续时间
 
-下面这套告警规则同步部署在 Prometheus 上，确保代理层任何熔断动作 30 秒内都能在值班群看到：
+假设一次提交后经过 4 秒副本才应用修改，而旧结果在提交后第 3 秒进入缓存。若缓存驻留 10 秒且期间没有被淘汰，旧值可能持续到提交后约第 13 秒。仅以缓存期作为新鲜度上限会漏算复制阶段。
 
-```yaml
-groups:
-  - name: proxysql_routing_alerts
-    rules:
-      - alert: ProxySQLPoolSaturated
-        expr: proxysql_connection_pool_used / proxysql_connection_pool_max > 0.9
-        for: 30s
-        labels: { severity: critical }
-        annotations:
-          summary: "ProxySQL 后端连接池濒临耗尽"
-      - alert: ProxySQLReplicaLagHigh
-        expr: proxysql_replication_lag_seconds > 15
-        for: 15s
-        labels: { severity: warning }
-        annotations:
-          summary: "从库复制延迟超阈值，需评估只读降级"
-      - alert: ProxySQLCacheHitLow
-        expr: rate(proxysql_query_cache_hits[5m]) / rate(proxysql_query_total[5m]) < 0.4
-        for: 5m
-        labels: { severity: warning }
+更严格的读取可以在应用中传递已提交的事务标识，确认目标副本已执行对应事务后，再通过同一后端读取并绕过结果缓存。若等待与读取落在不同副本，等待成功无法证明下一次读取包含目标修改。
+
+缓存容量还取决于不同查询文本的数量。假设有 10000 个热键，每个结果的有效载荷为 2 KiB，仅数据部分就约为 19.5 MiB。键、元数据、分配器开销和并发结果缓冲区还会占用额外内存。
+
+`mysql-query_cache_size_MB` 不是进程常驻内存的硬上限。评估内存压力时应同时采集缓存占用、条目数、清理活动和进程内存。大型导出即使重复执行，也应先限制结果规模和并发度。
+
+## 从统计增量定位请求去向
+
+### 对齐规则与后端计数
+
+在没有并行业务请求的实验代理上，分别于菜单查询执行前后运行以下管理语句。记录相同代理、相同时间窗口内的变化。中途若发生进程重启、规则重载或统计清零，应重新建立基线。
+
+```sql
+SELECT rule_id, hits FROM stats_mysql_query_rules WHERE rule_id = 100;
+SELECT hostgroup, srv_host, srv_port, status, ConnUsed, ConnFree, Queries
+FROM stats_mysql_connection_pool ORDER BY hostgroup, srv_host;
+SELECT Variable_Name, Variable_Value FROM stats_mysql_global
+WHERE Variable_Name LIKE 'Query_Cache%';
+SELECT hostgroup, username, digest_text, count_star,
+       sum_time / 1000.0 AS total_ms, max_time / 1000.0 AS max_ms
+FROM stats_mysql_query_digest
+WHERE username IN ('menu_ro','order_app') ORDER BY sum_time DESC;
 ```
 
-## 七、故障复盘：一次主库雪崩的救火
+`hits` 说明规则被匹配，后端池的 `Queries` 反映发往后端的查询活动。定位缓存命中还需要 `Query_Cache_count_GET_OK` 等缓存计数。直接把规则命中次数当成缓存命中次数会高估收益。
 
-这套配置跑了两个月都很稳，真正让我记忆深刻的是 11 月 18 日下午那次雪崩。问题不在架构本身，而在历史迁移时漏掉了一个参数。
+用同一窗口内的成功获取增量除以 `Query_Cache_count_GET` 增量，可估算缓存查找命中率。分母为零表示没有可供计算的查找样本，应标记为无数据，而非记录为零命中。
 
-### 7.1 事故时间线与扩散路径
+摘要表的 `sum_time` 与 `max_time` 以微秒表示。累计耗时适合筛选资源消耗较大的模板，最大耗时适合定位异常样本。最大值不能通过前后相减得到窗口最大值，也不能推导延迟分位数。
 
-14:32，运营后台新增了一个导出任务，对历史订单表执行了无索引条件查询，从库顺序扫描 400 万行，IO 瞬间打满。
+### 对照实际连接上限
 
-14:35，复制延迟冲到 42 秒，但当时 `mysql_replication_hostgroups.max_replication_lag` 仍沿用旧值 0，意味着延迟熔断根本没启用，读流量继续打在卡死的从库上。
+连接池统计中的 `MaxConnUsed` 表示使用峰值，不是配置额度。`ConnUsed + ConnFree` 反映当前已建立连接的规模，也不是允许建立的最大数量。计算繁忙比例需要关联运行时服务器配置。
 
-14:38，从库连接池被慢查询占满，客户端请求开始排队超时；部分框架重试机制把大量查询反复送回主库，主库 QPS 从 5,200 飙到 18,420，接口大面积 502。
-
-事故最严重时的监控快照如下，`SHUNNED` 状态竟然因为参数未生效而没有出现：
-
-```json
-{
-  "captured_at": "2026-11-18T14:36:12+08:00",
-  "hostgroup_0_master": {
-    "host": "10.20.3.11:3306",
-    "status": "ONLINE",
-    "conn_used": 240,
-    "conn_max": 240,
-    "qps": 18420,
-    "aborted_clients": 17
-  },
-  "hostgroup_1_replica": {
-    "host": "10.20.3.12:3306",
-    "status": "SHUNNED",
-    "replication_lag_sec": 42,
-    "pool_used_ratio": 0.98,
-    "top_slow_digest_ms": 28600
-  },
-  "query_cache": {
-    "size_mb": 128,
-    "hit_ratio": 0.12,
-    "entries": 9340
-  }
-}
+```sql
+SELECT p.hostgroup, p.srv_host, p.srv_port, p.status,
+       p.ConnUsed, p.ConnFree, s.max_connections,
+       ROUND(100.0 * p.ConnUsed / NULLIF(s.max_connections, 0), 1)
+         AS busy_pct
+FROM stats.stats_mysql_connection_pool AS p
+LEFT JOIN runtime_mysql_servers AS s
+  ON s.hostgroup_id = p.hostgroup
+ AND s.hostname = p.srv_host
+ AND s.port = p.srv_port
+ORDER BY p.hostgroup, p.srv_host, p.srv_port;
 ```
 
-### 7.2 止血过程中的关键动作
+关联键需要同时包含主机组、地址和端口。左连接保留找不到配置的统计行，便于识别切换期间的差异。比例为空时应先核对配置映射，不能直接把空值解释为池已满。
 
-第一步，我登录 6032 管理口查 `stats_mysql_processlist`，立刻锁定有 19 条同 digest 慢查询并发执行，最大单条耗时 28.6 秒。
+忙连接接近额度并伴随等待增加时，先区分锁等待、执行变慢和事务空闲。前两类可结合数据库执行计划和锁等待关系定位，事务空闲则需要检查应用从开启事务到提交之间的调用链。
 
-第二步，临时把该 digest 的规则 `timeout` 调到 3000ms 并直接屏蔽，同时把主库现成的连接上限从 240 临时放宽到 360 承接回退流量。
+## 分别演练延迟隔离与过载保护
 
-第三步，分批把异常查询对应规则导向从库标记 `OFFLINE_SOFT`，等长事务清完后重新拉回；从 14:40 开始止血，14:48 主库 QPS 回落到 5,600，MTTR 控制在 16 分钟。
+### 识别监控信号的限度
 
-### 7.3 复盘后固化的三条护栏
+复制监控、网络探测和连接池统计观察的是不同现象。复制线程停止时，数据库仍可能正常响应探测；数据库可以快速响应简单查询时，复杂查询仍可能因缺少索引而占用大量存储带宽。
 
-第一条是配置漂移巡检：用脚本每晚比对 `mysql_replication_hostgroups` 与 `mysql_servers` 中的 `max_replication_lag`，必须全部大于等于 15。
+| 信号 | 能说明的现象 | 需要补充的检查 | 可选动作 |
+| --- | --- | --- | --- |
+| 复制延迟超限 | 副本应用进度落后 | 复制线程、错误与采样时间 | 暂停向异常副本分配读取 |
+| 探测失败 | 代理到后端的探测异常 | 网络、凭据与连接限制 | 核查节点是否仍可选 |
+| 忙连接比例升高 | 可借用额度减少 | 事务时长、锁等待与排队 | 限制非关键并发 |
+| 缓存查找失败增加 | 更多查询可能访问后端 | 文本变化、过期与淘汰 | 评估后端剩余容量 |
 
-第二条是规则级超时兜底：所有 `SELECT` 规则统一设置 `timeout=5000`，大报表走独立只读账号并强制限流，避免拖垮在线业务池。
+在管理接口检查 `monitor.mysql_server_replication_lag_log` 与 `monitor.mysql_server_ping_log` 的近期记录。按地址、端口和采样时间对齐错误字段，再与连接池状态对照，避免把历史错误当作当前状态。
 
-第三条是自动死锁清理与缓存降级开关：一旦检测到 `pool` 利用率连续 15 秒高于 90%，自动把非核心表的缓存 TTL 下调 50%，腾出内存与连接余量。
+延迟读数为空不等于零。需要核对 `mysql-monitor_slave_lag_when_null`、采样间隔和连续超限判定设置。`max_latency_ms` 用于限制节点选择时可接受的网络延迟，不是单条业务查询的执行超时。
 
-## 八、监控采集、灰度上线与终态清单
+### 验证副本退出与恢复
 
-代理层改造最忌“一口气全量切”，我们前后花了 9 天才把订单主链路完全迁到 ProxySQL，靠的就是固定节奏的灰度放量和明确指标红线。
+先用未访问过的分类编号建立未命中样本，再对指定读组成员执行软下线。以下管理语句分阶段执行，在两次加载之间保留观察窗口。演练前确认剩余副本能够独立承受测试请求。
 
-### 8.1 灰度切流与放量节奏
+```sql
+UPDATE mysql_servers SET status = 'OFFLINE_SOFT'
+WHERE hostgroup_id = 20 AND hostname = '192.0.2.12' AND port = 3306;
+LOAD MYSQL SERVERS TO RUNTIME;
 
-第一天只旁路 5% 只读流量，确认无跨库报错、慢查询无突增；第三天扩到 20%，第五天扩到 50%，第七天全量只读。
+-- 暂停执行，核对连接排空、复制进度与剩余副本的查询增量
 
-写请求我单独放到了第八天，先切 10% 内部测试单再全量；每一步都保留 15 分钟以上观察窗，并准备好秒级切回直连的 DNS 回滚开关。
+UPDATE mysql_servers SET status = 'ONLINE'
+WHERE hostgroup_id = 20 AND hostname = '192.0.2.12' AND port = 3306;
+LOAD MYSQL SERVERS TO RUNTIME;
+```
 
-### 8.2 必须盯住的指标
+软下线阻止新的后端分配，已有绑定连接可能继续工作。观察时应使用新会话，并确保测试查询没有命中旧缓存。可先用维护账号插入新的分类记录，确认两个副本都已可见后再发起查询。
 
-上线阶段我死盯六个数字：连接池使用率不超过 75%、后端复用率不低于 10 倍、`Aborted_clients` 每分钟少于 5 次、P99 延迟低于 15ms、复制延迟始终低于 10 秒、代理内存不超过容器限额的 50%。
+手动下线只能验证调度和排空，不能证明复制延迟监控生效。验证自动隔离时，可在专用延迟复制实验环境中持续写入带版本的记录，待监控读数超过配置阈值，再核对节点状态和新查询分布。
 
-任何一项持续 3 分钟越线，触发暂停放量或自动回切，绝不带病扩大流量。
+自动监控产生的 `SHUNNED` 与手工维护状态来源不同。恢复时应检查复制线程、版本差距和连续探测记录，再观察节点是否重新接收请求。单次 `SELECT 1` 成功只能证明简单查询可执行。
 
-### 8.3 六个高频坑避坑清单
+硬下线可能中断正在执行的事务。如果连接在提交应答到达之前断开，客户端无法仅根据网络错误判断事务是否提交。涉及扣款或库存的写入应通过业务唯一键核对提交结果，避免直接重放。
 
-结合这次迁移和后来几次小故障，我整理了六个最容易踩却死伤最重的坑：
+### 定义读组耗尽后的行为
 
-| 高频坑 | 典型现象 | 我的避坑动作 |
-| --- | --- | --- |
-| 改表不 `LOAD TO RUNTIME` | 规则看似改了但流量无变化 | 每次改完立即核对 `runtime_mysql_*` |
-| 不 `SAVE TO DISK` | 进程重启后配置回退旧版本 | 变更脚本强制串联 `LOAD` 与 `SAVE` |
-| 缓存开了 `NOW()` 查询 | 页面数据长期不刷新引发客诉 | 规则只对静态字典表开启短 TTL |
-| 未设 `max_replication_lag` | 延迟熔断失效，慢库仍接流量 | 每晚脚本巡检非零延迟阈值 |
-| 长事务占满复用池 | 主库连接数突然顶到上限 | 开 `transaction_persistent` 并限 15s 超时 |
-| 硬摘除误踢活跃事务 | 支付或扣库存事务莫名回滚 | 常规故障只用 `OFFLINE_SOFT`，硬摘走工单 |
+隔离环境中可暂时将两个副本都设为软下线，再从新连接发送未缓存的匹配查询。检查客户端错误、请求耗时和写组计数。恢复时逐台核对状态，避免将临时维护配置保存到磁盘。
 
-### 8.4 上线前检查清单核验
+在静态分组且没有回退规则的前提下，匹配查询不会因为写组可用就自动改变目的组。若仍能立即取得结果，应核查缓存、已有连接绑定、规则是否匹配，以及写节点是否也注册在读组中。
 
-正式对外开放流量前，我会按下面这份清单逐项打钩，任何一项没确认都不允许切写流量：
+连接池饱和保护需要单独设计。应用可按请求类型设置并发许可、等待期限和重试预算。菜单读取超过等待期限时可返回允许使用的旧快照，订单核对则应明确返回暂时不可用，不能伪造成功状态。
 
-- [ ] `proxysql.cnf`、内存表、运行时表三处配置完全一致且已落盘 `proxysql.db`
-- [ ] 主从组 `max_replication_lag` 已设为 15 秒以上，Health Checker 探测周期 3 秒
-- [ ] 强一致读语句已覆盖 `FOR UPDATE` 与 `/*route:master*/` 规则并压测验证命中
-- [ ] `query_cache_size` 不超过 256M，且所有嵌套非确定性函数查询未开启缓存
-- [ ] 连接池使用率、复制延迟、缓存命中率三类 Prometheus 告警已接入值班群
-- [ ] 应急切回直连的配置与预案演练完成，回滚耗时控制在 60 秒以内
+过载期间缩短缓存期可能增加后端访问。若问题来自历史导出，优先暂停新导出并限制存量任务并发，再用 `EXPLAIN` 检查过滤列、索引选择和预计扫描范围。提高写组额度无法消除副本上的扫描成本。
 
-做到这一套，ProxySQL 就不再只是“多一层中间件”，而是真正能帮 MySQL 扛住大促、也能在故障时替你踩住刹车的流量防线。
+## 按验证结果安排发布与回退
+
+### 建立可比较的观察窗口
+
+先在相同数据集和请求分布下记录未启用缓存的基线。可以将规则的 `cache_ttl` 暂设为零并重新加载，确认菜单查询仍进入读组。恢复缓存期后分别记录冷缓存和稳定访问阶段，避免混合统计。
+
+比较窗口应保持客户端并发、查询参数分布与事务时长接近。若热键比例发生变化，即使代理配置完全相同，缓存命中率也会变化。每轮同时记录请求总量、失败量、延迟分布和后端查询增量。
+
+放量前先处理正确性偏差。订单查询进入读组、分类编号返回错误内容或提交结果无法核对，都应停止扩大范围。性能指标则以业务延迟目标和单副本剩余容量为依据，不采用统一的连接复用倍数。
+
+### 分开处理配置与流量回退
+
+规则尚未持久化且磁盘内容已确认正确时，可在管理接口执行 `LOAD MYSQL QUERY RULES FROM DISK`，核对内存表后执行 `LOAD MYSQL QUERY RULES TO RUNTIME`。模块级恢复会覆盖同类尚未保存的修改。
+
+若只需暂停分类缓存，保留读组目的地并把缓存期改为零，比停用整条规则更适合隔离变量。直接停用规则会让菜单查询进入默认写组，既改变缓存行为，也改变数据库负载分布。
+
+若需要切换应用连接地址，应先验证备用路径的认证、权限和连接预算，再逐步排空旧连接池。地址解析更新不会迁移已有事务。新旧连接池并存期间，还要把两条路径对同一数据库的连接消耗合并计算。
+
+恢复目标配置并通过正反例后，按实际变更模块分别执行 `SAVE MYSQL SERVERS TO DISK`、`SAVE MYSQL USERS TO DISK` 和 `SAVE MYSQL QUERY RULES TO DISK`。若调整过全局变量，还需单独保存变量模块。
+
+最终验收以业务结果为起点：订单版本符合提交顺序，分类缓存不会混淆编号，副本退出后未缓存请求按约定处理。再用规则、缓存、后端池和磁盘配置逐层核对，确认运行行为能够在重启后复现。

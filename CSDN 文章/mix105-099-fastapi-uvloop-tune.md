@@ -1,347 +1,381 @@
 # FastAPI Uvicorn 与 uvloop 调优实战：并发上限、积压队列与超时
 
-> 大促压测当天，网关把 QPS 从 1,800 推到 4,200 后，服务 CPU 只用了 35%，但上游 499 和 504 却同时冲到 12%，客户端日志满屏 `ConnectionResetError`。
-> 排查后才发现，瓶颈根本不在业务逻辑，而是监听队列被写满、uvloop 事件循环被同步调用卡死、全链路超时预算完全倒挂。
-> 下面完整复盘我在 16C32G 容器集群上，从内核参数、进程模型到客户端连接池的一套 FastAPI 调优方案。
+同样是每秒 1,000 次 HTTP 请求，每次都新建连接时，监听端口每秒需要接收约 1,000 条连接；如果每条连接平均承载 50 次请求，稳定期每秒只需新建约 20 条。两种负载对监听队列的压力相差很大，业务处理量却相同。
 
-## 一、故障现场与并发瓶颈定位
+反过来，即使监听队列始终为空，已经接入的请求仍可能在等待数据库连接。判断 FastAPI 服务的并发上限，关键在于分清哪一层在等待、等待期间占用什么资源，以及到期后哪些工作仍会继续。
 
-那晚服务跑的是 FastAPI 加 Uvicorn 单进程模式，`workers=1`，容器分到 4 核 CPU 和 8GB 内存。平时 QPS 稳定在 1,500 左右，接口 P99 只有 45 毫秒，大家一直觉得异步框架扛压很轻松。
+以下以 Linux 上的 Uvicorn、HTTP/1.1 和 Python 3.11 及以上版本为例。文中的数值用于容量推算和对照实验，不代表特定硬件上的实测性能。
 
-压测开始两分钟后，监控盘突然炸了：服务侧平均响应时间从 50 毫秒飙升到 3.8 秒，应用 CPU 却掉到 20% 以下，像是彻底躺平。网关侧大量请求在 3 秒就主动断开，Python 进程日志里却几乎看不到业务报错。
+## 一、沿请求路径区分三种排队
 
-我第一时间连上容器抓现场，先用 `ss -lnt` 看了监听套接字，发现 8000 端口 `Send-Q=2048`、`Recv-Q` 持续顶满 2,048。这说明连接已经进到了内核 accept 队列，但进程根本来不及把连接取出来处理。
+### 新建连接与复用连接
 
-### 1.1 故障现场与指标异动
-
-进一步拆解发现，有两个业务接口偷偷在协程里直接调用了同步 ORM 和同步 Redis 客户端。平时并发低，每次查询 10 到 20 毫秒，抖动被掩盖；一旦并发升到 400，事件循环线程被同步 IO 反复卡住。
-
-每个卡顿周期里，uvloop 无法继续监听套接字读事件，新连接堆积在内核队列，老连接超时关闭。客户端看到的现象就是连接超时与重置，而业务日志里只有零星几条慢查询提示。
-
-### 1.2 三类瓶颈区分方法
-
-排查异步服务并发问题，我习惯按“内核监听层、事件循环层、下游依赖层”三层逐个排除，而不是一上来就盲目加 worker 进程数。
-
-先看 `Recv-Q` 是否长期接近 `backlog`，再抓事件循环延迟指标或 `py-spy` 火焰图看是否有同步阻塞，最后核对数据库与第三方接口的连接池等待时间。只有定位清楚卡在哪一层，调参才不会白忙。
+反向代理终止客户端连接后，向后端发送请求时可以另建连接，也可以复用已有连接。因此，浏览器到网关的连接数不能直接代入后端的容量计算。即使前端使用 HTTP/2，后端也可能仍按 HTTP/1.1 分配连接。
 
 ```mermaid
 flowchart TD
-    A["客户端发起请求"] --> B["Nginx / Ingress 网关"]
-    B --> C["内核 SYN 队列"]
-    C --> D["Accept 监听队列 backlog"]
-    D --> E["Uvicorn 多 Worker uvloop"]
-    E --> F{"是否同步阻塞调用"}
-    F -- "是" --> G["事件循环停滞 请求排队超时"]
-    F -- "否" --> H["异步连接池 httpx / asyncpg"]
-    E --> I["线程池 run_in_threadpool"]
-    I --> H
-    H --> J["下游 MySQL / Redis / 第三方 API"]
+    A["网关收到请求"] --> B{"有可复用的上游连接？"}
+    B -->|否| C["TCP 握手"]
+    C --> D["已完成握手，等待 accept"]
+    D --> E["Uvicorn 读取 HTTP 报文"]
+    B -->|是| E
+    E --> F{"触发进程并发限制？"}
+    F -->|是| G["返回 503"]
+    F -->|否| H["FastAPI 执行路由"]
+    H --> I["等待下游连接池名额"]
+    I --> J["发起查询并读取结果"]
+    J --> K["归还连接并生成响应"]
 ```
 
-## 二、进程模型选择与监听队列积压
+监听队列保存等待应用接收的连接，不保存逐条 HTTP 请求。网关若已经建立一批持久连接，后续请求可以绕过握手和监听队列，直接进入对应进程的协议处理逻辑。
 
-定位出事件循环阻塞后，我仍然同步调整了进程模型。很多团队迷信“异步框架单进程就能打满多核”，但在 Python 里全局解释器锁依然存在，单进程无法利用多核 CPU。
+应用接收连接后，事件循环负责调度可运行的任务。协程等待异步查询时，循环可以处理其他连接；同步查询若占住循环线程，同一进程内已经就绪的任务也只能等待。
 
-在 4 核容器里，我最终采用 `workers=4`，每个进程绑定一个独立的 uvloop 事件循环。实测单进程极限 QPS 约 1,900，四进程均匀分摊后压测 QPS 达到 7,600，P99 回落到 68 毫秒，CPU 利用率稳定在 62%。
+连接池则有独立的等待条件。只有连接归还或允许建立新连接时，排队的调用才有机会继续。此时循环可能十分空闲，进程消耗的处理器时间也很少，但请求仍占用内存和入口连接。
 
-### 2.1 单进程与多进程取舍
+### 从时间记录判断位置
 
-选择 worker 数量不能拍脑袋填 CPU 核数乘二。内存占用、数据库连接池总连接数和容器内存限制必须一起算：每个 worker 若各自建立 20 条数据库连接，4 个 worker 就是 80 条。
+网关侧可以记录连接上游、收到响应头和完成响应的耗时。应用侧则分别记录进入路由、开始申请连接、取得连接、查询结束和归还连接的时间。两端使用相同的请求标识，重试时再附加尝试序号。
 
-我一般优先按容器 CPU 核数配置 `workers`，并给每个 worker 预留 250MB 到 400MB 的常驻内存余量。如果业务有较重 CPU 计算，再拆到独立任务队列，绝不在主请求协程里硬算。
+| 观测组合 | 值得优先验证的原因 | 区分方法 |
+| --- | --- | --- |
+| 新连接变慢，复用连接正常 | 握手延迟或接收速度不足 | 比较握手重传和监听溢出增量 |
+| 多条无关路由同时变慢 | 循环线程阻塞或进程未获调度 | 按进程对照唤醒延迟、线程栈和 CPU 配额 |
+| 仅访问数据库的路由变慢 | 连接竞争、慢查询或锁等待 | 分开统计取连接和持有连接的时间 |
+| 响应头很快，完整响应很慢 | 响应体较大或接收端读取缓慢 | 比较响应字节数、发送耗时和代理缓冲设置 |
 
-### 2.2 监听队列排障实操
+以 Nginx 为例，`$upstream_header_time` 从一次上游尝试开始计时，已经包含建立连接所花的时间。把它与 `$upstream_connect_time` 相加会重复计算，复用连接时接近零的建连时间也不能说明网络完全没有延迟。
 
-排查队列积压时，光看容器内的 `ss` 还不够，要同时看宿主机内核参数与 Uvicorn 启动参数。Uvicorn 默认 `backlog=2048`，但如果宿主机 `net.core.somaxconn` 只有 128，实际生效值会被内核截断成 128。
+单个进程内计算耗时适合使用单调时钟。不同机器的单调时钟没有共同原点，跨主机分析应通过请求标识关联各段耗时，不能直接相减两个进程记录的单调时间戳。
 
-我们在第一轮压测里就踩过这个坑：代码里把 `backlog` 改成 2048，可宿主机没调 `somaxconn`，压测一冲就丢包。把内核参数提到 4096 并重启服务后，突发 5,000 并发建连丢包率从 3.8% 降到了 0.02%。
+## 二、估算监听队列能吸收的突发量
 
-| 部署模式 | 并发吞吐表现 | 内存开销 | 适用场景 | 我的落地结论 |
-| --- | --- | --- | --- | --- |
-| 单 Worker + uvloop | 约 1,900 QPS | 低，约 320MB | 开发联调、低流量定时任务 | 禁止直接上大促生产 |
-| 多 Worker + uvloop | 约 7,600 QPS，P99 68ms | 中，约 1.4GB | 标准 API 网关与业务接口 | 生产首选，按核数配置 |
-| Gunicorn 管理 Uvicorn | 约 7,200 QPS | 较高，管理进程吃内存 | 老旧运维体系需平滑兼容 | 新项目直接用 Uvicorn 多进程 |
-| K8s HPA 水平扩容 | 随副本线性扩展 | 取决于副本数 | 流量波峰明显且无状态 | 与多 Worker 结合使用 |
+### 核对实际监听上限
+
+Linux 将尚未完成握手的连接与已经完成握手、等待 `accept()` 的连接分开管理。`tcp_max_syn_backlog` 与前一类状态有关；传给 `listen()` 的 `backlog` 主要约束后一类队列。
+
+对于处于 `LISTEN` 状态的 TCP 套接字，`ss` 的 `Recv-Q` 表示当前等待接收的连接数，`Send-Q` 显示监听积压上限。已建立连接的同名列通常表示字节数，两种状态不能混合汇总。
 
 ```bash
-# 1. 检查内核连接队列上限与监听积压
+# 在监听进程所属的 Linux 网络命名空间内执行
 sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog
 ss -lntp 'sport = :8000'
-
-# 2. 调整宿主机内核参数（写入 /etc/sysctl.d/99-fastapi.conf）
-echo "net.core.somaxconn = 4096" >> /etc/sysctl.d/99-fastapi.conf
-echo "net.ipv4.tcp_max_syn_backlog = 4096" >> /etc/sysctl.d/99-fastapi.conf
-echo "net.ipv4.tcp_tw_reuse = 1" >> /etc/sysctl.d/99-fastapi.conf
-sysctl -p /etc/sysctl.d/99-fastapi.conf
-
-# 3. 压测期间持续采样 Recv-Q 是否逼近 Send-Q
-watch -n 1 "ss -lnt 'sport = :8000' | awk 'NR==1 || NR==2 {print}'"
+ss -nt state syn-recv 'sport = :8000'
+nstat -az TcpExtListenOverflows TcpExtListenDrops TcpExtSyncookiesSent
 ```
 
-## 三、uvloop 事件循环与并发配比
+假设服务调用 `listen()` 时请求的长度是 2,048，而所在网络命名空间的 `somaxconn` 为 128，内核会将请求值截到 128。只调高应用参数并不能突破这个限制。
 
-Uvicorn 标准模式默认使用 asyncio 自带的 selector 事件循环，而安装 `uvloop` 后，Uvicorn 会自动切换到底层基于 libuv 的实现，不需要额外写 `uvicorn.run(..., loop="uvloop")` 也能生效。
+变更内核上限后，需要确认套接字是否重新执行了监听设置。若监听描述符由外部进程传入，还需要核对创建和管理套接字的一方。最终以目标端口显示的上限为准，而非配置文件中的预期值。
 
-不过很多教程把 uvloop 神化成“性能翻倍神器”，其实它的收益取决于 IO 密度。在高并发短连接场景下，uvloop 的吞吐提升大约 15% 到 25%，但绝对不会替你把同步阻塞代码变异步。
+`nstat` 的绝对计数需要在实验前后各读一次。监听溢出和丢弃计数可能包含同一网络命名空间内其他端口的事件，且一次连接的重传可能贡献多次事件。计数增量不能直接换算为业务请求失败率。
 
-### 3.1 事件循环加速边界
+### 计算队列增长与排空
 
-我们对比压测过 2,000 并发短请求接口：纯 asyncio 循环下 P99 为 96 毫秒，开启 uvloop 后降到 74 毫秒，CPU 系统调用开销下降约 18%。但如果代码里混入 `time.sleep(0.05)` 或同步 `requests.get`，uvloop 反而会因为单循环更重而把延迟抖动放大。
+假设一个空队列在接下来的 200 毫秒内，每秒有 3,000 条新连接完成握手，应用每秒只接收 2,000 条。在忽略容量限制和重传的模型下，新增积压为 `(3000 - 2000) × 0.2 = 200` 条。
 
-所以启用 uvloop 的前提是先把阻塞点清干净。我们在 CI 里加入了 `PYTHONASYNCIODEBUG=1` 开关和慢回调检测，只要事件循环单次调用超过 80 毫秒，就在测试阶段直接报警。
+如果只剩 128 个空位，按这个净增长速度，约 128 毫秒后就会耗尽空间。余下的连接可能受到重传和超时影响，不能据此断言恰好有 72 次请求失败。
 
-实际落地时，除了把同步库换成异步驱动，还要关注 `httptools` 与系统层面的配合。Uvicorn 默认的 h11 解析器在纯 Python 层做状态机解析，高并发短报文下解析开销占比不低；切换到 C 扩展实现的 `httptools` 后，HTTP 头部解析的 CPU 占用能再降一成左右。
+若队列足以容纳这 200 条连接，突发结束后到达率降至每秒 1,500 条，接收速率仍为每秒 2,000 条，则每秒可以消化 500 条积压，排空需要约 400 毫秒。
 
-### 3.2 同步阻塞排查手段
+排空时间和单条连接等待时间不同。按先到先服务且接收速度不变估计，排在这 200 条连接之后的新连接约需等待 100 毫秒。随后到达的连接延长了队列持续存在的时间，却不会排到该连接前面。
 
-定位阻塞最直接的办法是在压测容器里挂 `py-spy`，执行 `py-spy top --pid <pid>` 查看主线程热点栈。当时 15 秒抓样就抓到了 `pymysql` 和 `redis-py` 同步 socket 读了整整 38% 的采样。
+这个例子也说明了采样间隔的影响。一次突发及其恢复可能全部发生在两次一秒采样之间。瞬时队列读数为零时，仍需结合累计计数和同一时段的新建连接延迟判断。
 
-随后我把这两处改成 `asyncpg` 与 `redis.asyncio`，确实无法异步化的老 SDK 则丢进 FastAPI 自带的 `run_in_threadpool`，并单独限制线程池并发，避免打满默认的 40 个线程。
+## 三、用对照实验识别事件循环阻塞
 
-改完驱动并不代表万事大吉。线程池里的遗留 SDK 仍有并发积压风险，我单独配置了受控执行器和总信号量，把同时进入同步 SDK 的协程上限压在十二个，超时直接抛出降级响应。每次代码合并前还会跑一轮十分钟长稳压测，专门比对事件循环延迟曲线，避免新同事无意引入阻塞调用又把整条链路拖慢。
+### 固定协议与循环实现
 
-```python
-import os
-import uvicorn
-from fastapi import FastAPI
+Uvicorn 的 `--loop auto` 在支持且已安装 uvloop 的环境中可以选用 uvloop，否则通常采用 asyncio。uvloop 基于 libuv 实现事件循环，改变的是调度和网络事件处理方式，不改变普通函数的调用语义。
 
-app = FastAPI(title="order-api", docs_url=None, redoc_url=None)
+HTTP 解析器与事件循环是两个独立变量。若安装一组可选依赖后同时切换到 uvloop 和 httptools，吞吐差异就无法单独归因于循环实现。对照实验可以固定 `--http h11`，再分别选择两种循环。
 
-if __name__ == "__main__":
-    # 生产环境推荐由 CLI 传入 workers，关闭 reload 与 access log 降开销
-    uvicorn.run(
-        "app.main:app",
-        host="0.0.0.0",
-        port=8000,
-        workers=int(os.getenv("UVICORN_WORKERS", "4")),
-        loop="uvloop",
-        http="httptools",
-        backlog=4096,
-        limit_concurrency=1200,
-        timeout_keep_alive=15,
-        timeout_graceful_shutdown=25,
-        proxy_headers=True,
-        forwarded_allow_ips="10.0.0.0/8",
-        log_level="warning",
-    )
-```
-
-## 四、内核队列积压与监听参数调优
-
-除了 `somaxconn` 和 Uvicorn 的 `backlog`，中间网关的 keepalive 参数也直接影响连接复用率。我们发现 Nginx 上游 keepalive 超时设成 60 秒，而后端 Uvicorn `timeout_keep_alive` 只有 5 秒，结果后端刚关连接，Nginx 又往同一连接发请求，瞬间爆出一片 502。
-
-排查日志时可以看到大量 `Invalid HTTP request received` 和连接复用竞争错误。把网关 keepalive 超时压到小于后端回收时间，比如后端 `timeout_keep_alive=15`，网关设 `10s`，这类竞态错误立刻归零。
-
-### 4.1 内核半连接队列调优
-
-突发流量下 SYN 包会先进入半连接队列 `tcp_max_syn_backlog`。Linux 对半连接队列溢出默认是静默丢弃并重传，延迟往往直接超过客户端 3 秒超时。
-
-我将 `net.ipv4.tcp_max_syn_backlog` 调至 4096，同时确认 `tcp_syncookies=1` 保持开启，作为队列打满时的最后兜底。SSD 压测机同时调高了本地临时端口范围，防止客户端侧报错。
-
-### 4.2 容器积压与限流配合
-
-容器部署时曾遇到另一个诡异现象：`Send-Q` 明明有 4,096，但 `Recv-Q` 只有几十，业务却依然偶发超时。抓包后确认是四个 worker 之间争抢接收新连接，某段时间单个 worker 卡在 GC，其他三个 worker 空闲却接不到任务。
-
-我们最终给每个容器设置了 `limit_concurrency=1200`，超过上限由 Uvicorn 直接返回 503，而不是无限排队把内存吃光。配合网关层的令牌桶限流，队列长度始终控制在 300 以内。
-
-```text
-# 调优前：压测 QPS 4200 时的实时现场
-State  Recv-Q Send-Q Local Address:Port Peer Address:Port
-LISTEN 2048   2048   0.0.0.0:8000      0.0.0.0:*
-INFO: 192.168.12.44:51822 - "POST /orders/submit HTTP/1.1" 200 128B
-WARNING: Invalid HTTP request received.
-ERROR: connection_reset peer=10.20.3.18:49210 (client disconnected while queuing)
-
-# 调优后：内核 backlog 4096 + workers 4 + uvloop + limit_concurrency 1200
-State  Recv-Q Send-Q Local Address:Port Peer Address:Port
-LISTEN 0      4096   0.0.0.0:8000      0.0.0.0:*
-INFO: avg loop lag=3.2ms max=18.4ms p99=68ms drop_rate=0.02%
-```
-
-## 五、全链路超时分层与优雅退出控制
-
-高并发系统里最怕的不是慢，而是超时配置倒挂。当时客户端设置了 3 秒超时，Nginx 代理超时 5 秒，FastAPI 查下游数据库超时 10 秒，结果客户端早断开了，后端还在继续跑重查询，把数据库连接池全占死。
-
-调优后我坚持“越靠外超时越短，越靠内超时略长但留出收尾空间”的预算原则。一旦上游已放弃，内部请求应在几百毫秒内感知取消并释放连接池资源。
-
-### 5.1 全链路超时预算表
-
-在订单提交链路上，我按总预算 2.8 秒倒推各跳耗时上限。核心原则是让内层超时总和不超过外层总预算，同时给网关留出 200 毫秒头部缓冲。
-
-此外，发布滚动重启时，`timeout_graceful_shutdown` 必须小于 K8s `terminationGracePeriodSeconds`。当初没改默认值导致 Pod 写入 `SIGTERM` 后 10 秒硬杀，正在提交的 600 条订单请求直接断连。
-
-| 链路层级 | 原配置 | 调优后配置 | 关键作用 | 失败兜底策略 |
-| --- | --- | --- | --- | --- |
-| 客户端 SDK | 3,000ms 总超时 | 2,800ms 总超时 | 避免用户死等 | 提示稍后重试并带幂等键 |
-| Ingress / Nginx | proxy_read 5s | proxy_read 3.2s | 回收卡死后端 | 返回 504 并记录 trace_id |
-| FastAPI 业务层 | 无硬超时 | 2.5s 包裹协程 | 及时释放资源 | 捕获 TimeoutError 返回 504 |
-| 下游连接池 | 读超时 10s | 连接 0.5s / 读 1.2s | 防慢查询拖垮池 | 熔断降级走缓存或队列 |
-| 优雅退出窗口 | 默认 10s | 25s（Pod 35s） | 等在途请求结束 | 预摘流后再发 SIGTERM |
-
-### 5.2 优雅退出与存活性探针
-
-Kubernetes 滚动发布时，容器同时收到停流量与 `SIGTERM`，很容易出现那几十毫秒窗口里新请求打进正准备关闭的进程。正确做法是加上 `preStop` 休眠 3 秒并调用 `sleep`，等 Endpoint 同步完成后再触发退出。
-
-同时，存活探针不要打到依赖数据库的业务接口，否则数据库短抖动会把整个 Pod 重启雪崩。我们用独立的 `/healthz` 返回静态 200，就绪探针 `/readyz` 检查连接池与事件循环延迟。
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: order-api
-spec:
-  replicas: 6
-  template:
-    spec:
-      terminationGracePeriodSeconds: 35
-      containers:
-        - name: api
-          image: registry.local/order-api:1.8.2
-          command: ["uvicorn", "app.main:app"]
-          args: ["--host=0.0.0.0", "--port=8000", "--workers=4",
-                 "--loop=uvloop", "--http=httptools", "--backlog=4096",
-                 "--limit-concurrency=1200", "--timeout-keep-alive=15",
-                 "--timeout-graceful-shutdown=25"]
-          lifecycle:
-            preStop:
-              exec: { command: ["sh", "-c", "sleep 3"] }
-          readinessProbe:
-            httpGet: { path: /readyz, port: 8000 }
-            periodSeconds: 5
-            timeoutSeconds: 2
-```
-
-## 六、异步连接池并发上限与压测验证
-
-服务端调顺了，下游连接池如果不设上限，多 worker 瞬间放大十倍连接会把数据库直接打死。我们按“单实例 4 worker × 每 worker 最大 40 并发 × 6 副本理论峰值，再在连接池层设硬上限”来做容量闭环。
-
-实测发现，如果连接池耗尽后默认无限等待，请求就会排在锁后面把协程堆到几万个，最终触发内存紧张。给连接池加上获取超时和 `asyncio.Semaphore` 信号量，排队就立刻可见可控。
-
-### 6.1 异步连接池并发上限
-
-以调用第三方支付网关为例，每个 worker 限制 `httpx.AsyncClient` 最大连接 60、最大保持连接 20，外加业务级信号量 80。超过并发直接快速失败并进入降级队列，P99 不会再被无限拖长。
-
-另外要记住 `limits` 必须放到 `httpx.AsyncClient` 构造函数里，而不是每次请求新建客户端。早期代码每次调用都 `async with httpx.AsyncClient()`，导致压测时门本地端口耗尽、TLS 握手 CPU 涨到 90%。
-
-### 6.2 压测脚本与验收门槛
-
-我把压测指标固化为四项硬门槛：P99 小于 150 毫秒、5xx 与超时率低于 0.1%、事件循环延迟 P99 低于 15 毫秒、监听队列 `Recv-Q` 不超过 200。达不到就回退参数继续查阻塞点。
-
-压测时采用阶梯升压而非一步拉满，每档稳定运行 3 分钟，同时采集应用侧与网关侧日志。只有入口 QPS 与出口 200 成功数接近，且数据库连接数平稳，才算真正通过。
-
-很多团队只看入口 QPS 和平均响应时间，其实平均值最容易骗人。只要九成请求跑在十毫秒、一成请求卡在三秒，平均耗时依然好看，但用户体验已经崩盘。因此压测仪表盘必须把 P95、P99 和超时率拆开看，同时关联下游连接池等待队列长度与网关重试次数，才能看清真实瓶颈到底藏在入口、事件循环还是第三方接口。
-
-```json
-{
-  "service": "order-api",
-  "runtime": {
-    "workers": 4,
-    "loop": "uvloop",
-    "http": "httptools",
-    "backlog": 4096,
-    "limit_concurrency": 1200
-  },
-  "baseline_metrics": {
-    "qps": 7600,
-    "p99_ms": 68,
-    "loop_lag_p99_ms": 6.4,
-    "timeout_rate_pct": 0.04,
-    "listen_recv_q_max": 86
-  }
-}
-```
+以下实验模块假设命名为 `bench.py`，仅在本机测试环境运行。两个等待接口都设置约 50 毫秒的延迟，差异在于等待期间是否释放循环线程。另一个轻量接口用于观察无关请求受到的影响。
 
 ```python
 import asyncio
-import httpx
+import os
+import time
+from fastapi import FastAPI
 
-_pool_sem = asyncio.Semaphore(80)
+app = FastAPI()
 
-def build_client() -> httpx.AsyncClient:
-    timeout = httpx.Timeout(connect=0.5, read=1.2, write=0.5, pool=0.3)
-    limits = httpx.Limits(max_connections=60, max_keepalive_connections=20)
-    return httpx.AsyncClient(timeout=timeout, limits=limits)
+@app.get('/ping')
+async def ping():
+    return {'pid': os.getpid()}
 
-async def fetch_order(client: httpx.AsyncClient, order_id: str) -> dict:
-    async with _pool_sem:
-        resp = await client.get(f"https://pay.internal/v1/orders/{order_id}")
-        resp.raise_for_status()
-        return resp.json()
+@app.get('/cooperative')
+async def cooperative():
+    await asyncio.sleep(0.05)
+    return {'mode': 'async'}
+
+@app.get('/blocking')
+async def blocking():
+    time.sleep(0.05)  # 仅用于构造阻塞对照组
+    return {'mode': 'sync'}
 ```
 
-```sql
--- 基于链路追踪日志表定位超时热点与连接池排队情况
-SELECT
-    route,
-    DATE_FORMAT(created_at, '%H:%i') AS minute_bucket,
-    COUNT(*) AS total_req,
-    SUM(CASE WHEN status = 504 THEN 1 ELSE 0 END) AS timeout_504,
-    ROUND(AVG(duration_ms), 1) AS avg_ms,
-    MAX(duration_ms) AS max_ms
-FROM api_access_log
-WHERE created_at >= NOW() - INTERVAL 20 MINUTE
-GROUP BY route, minute_bucket
-HAVING timeout_504 > 10 OR max_ms > 2500
-ORDER BY timeout_504 DESC
-LIMIT 20;
-```
-
-## 七、六个高频坑与真实排障复盘
-
-那两周我在联调和压测环境反复翻车，发现绝大多数故障并非框架本身有 bug，而是把同步思维直接套在异步框架上，或者对不同层级参数的优先级理解错了。
-
-下面六条都是我们真实踩过并留下修改单的坑，每条都附有直接可执行的改法，建议上线前逐条对照检查，别等大促当天才补课。
-
-### 7.1 六个高频坑清单
-
-很多同事在排查 499 时只盯着业务代码，其实一小半问题出在网关 keepalive 与后端不一致，或者容器内 `ulimit -n` 只有 1024，压测刚过半就直接 `Too many open files`。
-
-再比如用 `uvicorn --reload` 压测、在协程里调同步 `time.sleep`、把 `workers` 设成 `0` 以为能自动识别容器核数，都是实战里最容易吞时间的低频隐雷。
-
-| 序号 | 高频坑表现 | 根因定位 | 立即修复方式 |
-| --- | --- | --- | --- |
-| 1 | 并发一高就 499 / 连不上 | 内核 `somaxconn` 截断 backlog | 宿主机调至 4096 并重启进程 |
-| 2 | CPU 很低但接口全卡死 | 协程内混入同步 IO 阻塞 uvloop | 改异步驱动或丢进线程池 |
-| 3 | 网关频繁报 Invalid HTTP | keepalive 超时大于后端回收值 | 网关设 10s，后端设 15s |
-| 4 | 压测突然报文件句柄耗尽 | 容器默认 `ulimit -n=1024` 且未关访问日志 | 调整 nofile 至 65535，减少日志刷盘 |
-| 5 | 发版重启大量订单中断 | 优雅退出窗口短于在途耗时 | preStop 休眠 3s，grace 设 25s |
-| 6 | 下游连接池雪崩拖死 DB | 每次请求新建客户端或无限等待 | 全局复用客户端，设 pool 超时与信号量 |
-
-## 八、上线前检查清单与容量收尾策略
-
-整套调优落地后，同规格 16C32G 四副本集群在 6,000 持续 QPS 下稳定运行，P99 从故障时的 3,800 毫秒压到 72 毫秒，内存占用仅增长 18%。更重要的是，后续流量再涨两倍时，团队知道该在哪一层扩，而不是盲目重启扩容。
-
-发布前我要求值班同学按清单逐项打勾并留存压测报告截图。任何一项未达标，宁可下调限流阈值也不允许带着未验证的参数进生产。
-
-### 8.1 上线前检查清单
-
-- [ ] 确认容器 `UVICORN_WORKERS` 与 CPU 核数匹配，禁止开启 `--reload`。
-- [ ] 核对宿主机 `net.core.somaxconn` 与 `tcp_max_syn_backlog` 均不低于 4096。
-- [ ] 确认生产已安装 `uvloop` 与 `httptools`，启动日志显示 `Started server process` 多个 worker。
-- [ ] 网关上与 Uvicorn 的 keepalive 超时满足“网关小于后端至少 5 秒”。
-- [ ] 全链路超时预算满足内层小于外层，异步连接池设置明确连接超时与读超时。
-- [ ] 验证 `/healthz` 无外部依赖，`/readyz` 能反映连接池健康，且已配置 `preStop` 休眠。
-- [ ] 用 `py-spy top` 与事件循环延迟指标抽检 10 分钟，确认单次阻塞小于 80 毫秒。
-- [ ] 确认容器 `ulimit -n` 已放大到 65,535，关闭非必要出口日志。
-
-### 8.2 容量收尾与监控告警
-
-调优不是一次性交作业。我后来把四个信号接入告警：监听队列 `Recv-Q` 连续 1 分钟超过 500、事件循环延迟 P99 超过 30 毫秒、5xx/超时率超过 0.5%、Pod 内存使用率超过 80%。
-
-另外，每次大促前还要压测上游网关与下游存储的联动水位。四副本服务同时承载六千 QPS 时，如果数据库单实例连接上限只有一千五百条，即便应用层信号量放得再宽，最终也会在数据库侧排队卡死。把整条链路每跳的并发容量对齐，再预留三成余量应对流量突刺，才算真正稳得住。
-
-最后留一段压测收尾脚本，用于每次发版前自动打一轮 3,000 并发回归，确保新加进来的同步依赖不会在不知不觉间再次拖垮事件循环。
+先以单进程运行，避免不同进程分担阻塞而掩盖现象。启动命令显式指定循环和解析器，不开启自动重载。第二轮在相同环境中将 `asyncio` 改为 `uvloop`，其余选项不变。
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-TARGET="http://10.20.1.15:8000/orders/submit"
-for CONC in 500 1500 3000; do
-  echo "=== ramp concurrency=${CONC} ==="
-  wrk -t4 -c${CONC} -d60s --latency -s post_order.lua "${TARGET}" \
-    | tee "reports/wrk_${CONC}.log"
-  ss -lnt 'sport = :8000' | awk 'NR==2 {print "after conc=" ENVIRON["CONC"] " recv_q=" $2 " send_q=" $3}'
-done
+python -m uvicorn bench:app --host 127.0.0.1 --port 8000 \
+  --workers 1 --loop asyncio --http h11 \
+  --backlog 256 --timeout-keep-alive 10 --no-access-log
 ```
 
-回看这次调优，真正救命的并不是某一条神奇参数，而是把队列、事件循环、连接池与超时四层拆开观测、逐层收敛。只要坚持用数据说话、压测闭环，FastAPI 在单机上跑出稳定高并发其实一点都不神秘。
+对于阻塞接口，每次请求独占循环线程至少约 0.05 秒，仅这段串行等待就把单循环的处理能力限制在每秒约 20 次。即使休眠释放了解释器锁，负责该循环的线程仍无法调度其他协程。
+
+对于异步接口，若始终有 10 个在途请求，忽略网络、调度和序列化成本，按每个请求恰好耗时 0.05 秒计算，理想完成速率为每秒 200 次。这是给定并发下的推算值，并非 uvloop 的性能承诺。
+
+### 测量唤醒延迟
+
+探针可以先计算预计唤醒时刻，再记录协程实际恢复执行时超出的时间。下面的采样函数可在应用生命周期内作为独立任务运行，传入的 `observe` 应为不阻塞的本地指标记录函数。
+
+```python
+import asyncio
+
+async def sample_lag(observe, interval=0.02):
+    loop = asyncio.get_running_loop()
+    while True:
+        target = loop.time() + interval
+        await asyncio.sleep(interval)
+        lag = max(0.0, loop.time() - target)
+        observe(lag * 1000)  # 毫秒
+```
+
+每轮从实际恢复时刻重新计时，可以避免把一次停顿重复算到后续样本。代价是停顿期间没有新样本，长时间阻塞可能只产生一个大值，因此还应记录最大值、样本数和最近一次采样时间。
+
+如果一个进程的唤醒延迟上升，而其他进程正常，可以在同一时间窗检查该进程的线程栈。同步读取套接字、长时间解析大对象和密集计算都可能导致类似曲线，处理方式却不同。
+
+如果多个进程同时出现停顿，容器的处理器配额也值得检查。以 cgroup v2 为例，`cpu.stat` 中受限周期数和受限时间的增量有助于识别调度限制。整台主机的平均使用率不能代替容器视角。
+
+### 隔离同步依赖
+
+FastAPI 会把普通 `def` 路由交给线程池执行，但在 `async def` 路由里直接调用普通辅助函数，没有自动切换线程的过程。同步驱动可以改用兼容同一数据库的异步驱动，或交给受限线程池执行。
+
+例如，`asyncpg` 面向 PostgreSQL，不能直接替换 MySQL 客户端。切换数据库驱动还需核对事务边界、连接复用和取消查询的行为，特别是异常路径能否把连接恢复到可用状态。
+
+将阻塞调用转交线程后，取消等待结果的协程并不等于停止已经运行的线程。同步客户端仍需设置网络超时。对于持续占用处理器的纯 Python 计算，独立进程通常比继续增加线程更适合隔离计算负载。
+
+## 四、按进程和副本核算并发容量
+
+### 用平均耗时推算在途量
+
+在流量稳定、队列没有持续增长的时间窗内，平均在途量约等于完成速率乘以平均停留时间。公式两侧必须对应同一个边界，例如都从进入应用算到应用完成响应，而不能混用网关耗时和数据库吞吐。
+
+假设每秒完成 800 次请求，平均停留 120 毫秒，则平均在途量为 `800 × 0.12 = 96`。若其中四分之一需要一次查询，平均持有数据库连接 40 毫秒，平均占用的数据库连接只有 `800 × 0.25 × 0.04 = 8` 条。
+
+这两个平均值既不是峰值，也不是推荐的硬上限。查询集中到达时，即使平均只占用八条连接，容量为八的池也会出现排队。把平均耗时替换为第九十九百分位耗时，同样推不出在途量的对应百分位。
+
+### 区分进程限制和池限制
+
+Uvicorn 的 `--limit-concurrency` 在工作进程内检查连接数或任务数，达到限制时可能返回 503。它不是按秒补充额度的速率限制器，也不是只统计正在执行数据库操作的路由计数器。
+
+空闲持久连接也可能占用连接计数。测试较低阈值时，需要分别记录当前连接数、活跃任务数和拒绝数。把阈值设置为期望同时执行的请求数，未必能得到相同数量的成功请求。
+
+| 机制 | 计量对象 | 达到上限后的行为 |
+| --- | --- | --- |
+| 监听积压上限 | 等待接收的新连接 | 后续建连可能延迟或失败 |
+| Uvicorn 并发限制 | 单进程连接或任务 | 在路由执行前可能返回 503 |
+| 业务信号量 | 已取得许可的操作 | 其余协程等待许可，除非另设期限 |
+| 数据库连接池 | 可同时借出的连接 | 等待归还、扩展到溢出上限或超时 |
+| 网关速率限制 | 指定时间内到达的请求 | 按策略延迟或拒绝超额请求 |
+
+多个工作进程通常各有独立的事件循环和连接池。共享监听套接字并不意味着共享数据库池，已经被某个进程接收的持久连接也不会随每次请求重新均匀分配。
+
+### 为扩容预留数据库连接
+
+假设数据库允许 300 条连接，其中 60 条留给维护和其他服务，剩余 240 条可供当前应用使用。常态有 4 个副本，每个副本运行 3 个进程，每个进程创建一个池。
+
+若平均分配全部额度，每池上限为 `240 ÷ (4 × 3) = 20`。若更新期间有 5 个副本同时持有连接，原配置的理论上限会升到 300 条，超过应用可用额度 60 条。
+
+按最多 5 个副本重新计算，每池至多 16 条。若连接池允许额外创建 4 条溢出连接，则常规池大小至多为 12 条。若终止中的旧副本仍持有连接，还需按实际重叠进程数下调额度。
+
+下面的计算把池数量和溢出额度显式列出。对于有读写分离的服务，读库和写库若不共享容量，应分别计算；若多个池最终指向同一实例，则必须合并计数。
+
+```python
+from math import floor
+
+def pool_size(total, reserved, replicas, workers, pools, overflow):
+    instances = replicas * workers * pools
+    if instances <= 0 or not 0 <= reserved < total:
+        raise ValueError('invalid capacity')
+    size = floor((total - reserved) / instances) - overflow
+    if size < 1:
+        raise ValueError('insufficient connections')
+    return size
+
+assert pool_size(300, 60, 5, 3, 1, 4) == 12
+```
+
+数据库允许建立的最大连接数只是资源边界，不能代表可高效并行执行的查询数。如果增加连接后锁等待升高、每秒完成的查询数不再增加，继续扩大池只会把等待从应用转移到数据库。
+
+## 五、给下游访问设置明确的等待期限
+
+### 按剩余时间分配预算
+
+假设一次只读查询的端到端期限为 3 秒，网关转发和结果回传合计预留 500 毫秒，应用阶段最多使用 2.5 秒。应用再为参数处理和结果编码预留 400 毫秒，下游访问最多使用 2.1 秒。
+
+若进入下游阶段时应用已经耗费 800 毫秒，且返回前还要保留 200 毫秒，下游实际可用时间就只有 `2.5 - 0.8 - 0.2 = 1.5` 秒。每次调用重新启动完整的 2.1 秒计时会突破外层期限。
+
+| 超时类型 | 计时范围 | 容易遗漏的等待 |
+| --- | --- | --- |
+| 业务许可等待 | 请求获取信号量的时间 | 获得许可后仍可能等待连接 |
+| HTTPX 池超时 | 从池申请连接的时间 | 不覆盖业务层预先排队 |
+| HTTPX 连接超时 | 建立网络连接的阶段 | 不覆盖后续响应体传输 |
+| HTTPX 读取超时 | 等待接收下一块数据的时间 | 持续缓慢发送可能使总耗时很长 |
+| 协程总期限 | 指定异步上下文内的工作 | 不覆盖进入上下文前的处理和退出后的编码 |
+
+Nginx 的 `proxy_read_timeout` 同样约束相邻两次读取之间的等待，并非整个请求的绝对期限。假设上游每隔一秒发送一块数据，即使读取超时设为两秒，完整传输仍可能持续数十秒。
+
+### 在应用生命周期内复用客户端
+
+以下独立示例用本机 9000 端口表示测试依赖，约定 `/stock` 返回小型 JSON 对象。客户端在每个工作进程启动时创建，关闭时释放。业务许可限制同时访问该依赖的操作数，连接池限制底层连接资源。
+
+```python
+import asyncio
+from contextlib import asynccontextmanager
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+
+@asynccontextmanager
+async def lifespan(app):
+    limits = httpx.Limits(max_connections=12, max_keepalive_connections=6)
+    timeout = httpx.Timeout(connect=0.3, read=1.0, write=0.3, pool=0.1)
+    app.state.slots = asyncio.Semaphore(10)
+    async with httpx.AsyncClient(
+        base_url='http://127.0.0.1:9000', limits=limits,
+        timeout=timeout, trust_env=False,
+    ) as client:
+        app.state.client = client
+        yield
+
+app = FastAPI(lifespan=lifespan)
+```
+
+`max_keepalive_connections` 表示允许保留的空闲连接数，不是同时执行请求的上限。例中仅有一个调用入口且每次只发一个请求，十个业务许可会先于十二条连接构成约束。
+
+若其他路由共享客户端但没有使用相同的信号量，池等待仍然可能发生。分别统计许可等待超时与池等待超时，有助于区分业务限额不足和共享资源被其他调用占用。
+
+```python
+@app.get('/stock')
+async def stock(request: Request):
+    state = request.app.state
+    try:
+        async with asyncio.timeout(2.1):
+            await asyncio.wait_for(state.slots.acquire(), timeout=0.1)
+            try:
+                r = await state.client.get('/stock')
+                r.raise_for_status()
+                return r.json()
+            finally:
+                state.slots.release()
+    except httpx.PoolTimeout:
+        raise HTTPException(503, 'pool busy')
+    except httpx.TimeoutException:
+        raise HTTPException(504, 'upstream timeout')
+    except TimeoutError:
+        raise HTTPException(503, 'local budget exhausted')
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, 'invalid upstream response')
+```
+
+这里把本地许可等待和本地总预算耗尽统一映射为 503，连接池超时也按本地资源不足处理。`PoolTimeout` 属于 HTTPX 超时异常，必须在更宽泛的异常分支之前捕获。状态码映射属于接口约定，不是框架自动推断的根因。
+
+`finally` 从成功取得许可后才开始保护，获取失败不会多释放一次许可。异步取消会触发清理，但不会强制中断同步的 JSON 解析。大响应需要另设字节上限，必要时采用流式读取并保证响应被关闭。
+
+### 限制重试造成的额外负载
+
+假设下游访问还剩 1.5 秒，首次尝试耗时 900 毫秒，退避又占去 200 毫秒，第二次尝试最多只剩 400 毫秒。如果建立连接和读取响应通常就需要更长时间，继续重试会占用本可释放的许可。
+
+网关与应用若各自允许两次尝试，一次入口请求最多触发四次下游调用。过载期间应明确由哪一层负责重试，并把重试次数、退避和排队都计入同一个截止时间。
+
+对于创建订单等写操作，读取响应超时不表示事务没有提交。只有服务端具备持久化幂等记录、能识别相同业务键并返回既有结果时，重复提交才有明确语义。否则应先查询操作状态。
+
+## 六、区分连接空闲与进程退出超时
+
+### 核对代理侧的连接复用
+
+Uvicorn 的 `--timeout-keep-alive` 控制一次响应完成后等待下一次请求的空闲时间，不限制活跃请求的执行时长。把它调小可以更早回收空闲连接，也可能提高握手频率和监听队列压力。
+
+以下片段放在 Nginx 的 `http` 上下文中，假设后端空闲超时为 10 秒，代理侧将上游空闲连接保留 7 秒。显式使用 HTTP/1.1 并清除逐跳的 `Connection` 头，便于验证普通 HTTP 请求的复用行为。
+
+```nginx
+upstream local_api {
+    server 127.0.0.1:8000;
+    keepalive 16;
+    keepalive_timeout 7s;
+}
+server {
+    listen 127.0.0.1:8080;
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass http://local_api;
+        proxy_connect_timeout 500ms;
+        proxy_read_timeout 3s;
+    }
+}
+```
+
+`keepalive 16` 限制每个 Nginx 工作进程为该上游组缓存的空闲连接数，不限制活动连接总数。若有四个代理工作进程，最多可能缓存 64 条空闲连接，实际落到各后端进程的数量还与负载分配有关。
+
+让代理较早淘汰空闲连接可以减少复用临近关闭连接的机会，但无法消除所有竞态。验证时可以分别设置小于、接近和大于空闲期限的请求间隔，对比后端连接标识、握手次数和代理错误日志。
+
+Nginx 日志中的 499 通常表示其客户端提前关闭了连接。502 可能涉及上游重置或无效响应，504 则常与等待上游超时有关。仅凭这些状态码或一条无效 HTTP 报文警告，不能认定空闲超时配置错误。
+
+### 计算终止宽限期
+
+Kubernetes 的终止宽限期通常在执行 `preStop` 之前开始计时。端点状态变化和代理更新并非瞬间完成，固定休眠只能提供传播时间，不能证明所有入口都已停止转发。
+
+假设总宽限期为 35 秒，终止钩子耗时 5 秒，Uvicorn 等待连接和任务结束的窗口为 22 秒，则只剩约 8 秒用于进程管理、生命周期清理与调度波动。关闭数据库池和刷新缓冲区的时间也要计入。
+
+`--timeout-graceful-shutdown` 不能当作整个进程退出时间的硬上限。验证时应分别记录最后一个新请求进入、终止信号到达、最后一个在途请求结束和进程退出的时间，检查实际顺序与剩余时间。
+
+存活探针适合检查进程能否响应轻量请求。就绪探针反映实例是否适合继续接收流量。若共享数据库短暂变慢就导致全部实例同时退出就绪状态，仍能正常服务的缓存查询也会失去入口。
+
+## 七、通过分组压测验证容量边界
+
+### 分离连接成本与处理成本
+
+回到单进程实验模块，先测试轻量接口，再分别测试异步等待和同步阻塞。以下命令使用本机 `wrk`，每组固定十条连接。最后一组通过关闭连接复用观察建连成本，不混入下游数据库或远程网络波动。
+
+```bash
+base=http://127.0.0.1:8000
+for route in ping cooperative blocking; do
+  wrk -t2 -c10 -d30s --timeout 3s --latency "$base/$route"
+done
+wrk -t2 -c10 -d30s --timeout 3s --latency \
+  -H 'Connection: close' "$base/ping"
+```
+
+顺序运行只能比较各接口单独承压时的行为。要验证跨路由影响，可以在等待接口承压期间，从另一个终端以每秒一次的频率访问 `/ping`，记录请求耗时和返回的进程号。两轮实验保持探测速率不变。
+
+若轻量请求仅在阻塞组变慢，并且循环唤醒延迟同步升高，说明同步等待影响了其他任务。若更换循环后两组差异仍在，首先应处理阻塞调用，而不是根据单一吞吐数字选择事件循环。
+
+短连接实验还要观察发压端的临时端口、打开文件数和处理器使用率。发压进程与服务共用主机时会竞争处理器，回环接口也不包含真实链路时延，因此该实验适合验证机制，不适合直接外推集群容量。
+
+### 识别负载模型的偏差
+
+固定连接数的客户端通常在收到响应后才继续发起请求。服务变慢时，实际到达率会随之下降。假设十条连接各自只有一个在途请求，当平均耗时从 50 毫秒变为 500 毫秒，理想请求速率就从每秒 200 次降到 20 次。
+
+若目标是验证持续到达的固定流量，还需要能按计划时刻发起请求的负载模型。记录计划发送量、实际发送量和未能按时发出的数量，避免把发压端已经排队的请求从延迟统计中排除。
+
+| 对照组 | 仅改变的条件 | 判断依据 |
+| --- | --- | --- |
+| 连接复用组 | 持久连接与每次关闭 | 每秒新连接数、监听溢出增量、建连耗时 |
+| 循环实现组 | asyncio 与 uvloop | 相同成功吞吐下的处理器时间和唤醒延迟 |
+| 进程数量组 | 单进程与多进程 | 各进程请求分布、总内存和数据库等待 |
+| 下游限额组 | 业务许可数量 | 许可等待、下游执行时间和拒绝比例 |
+
+比较进程数量时，如果每个进程的池大小不变，整体连接额度也在变化。为了单独评估进程调度收益，可以固定总连接额度，再按进程数重新分配，另设一组观察扩大总额度的效果。
+
+### 同时验收延迟和成功率
+
+假设一轮发出 10,000 次请求，其中 9,850 次在 100 毫秒内成功，100 次迅速返回 503，50 次在客户端超时。即使成功样本的第九十九百分位不超过 100 毫秒，按全部请求计算的按时成功率仍只有 98.5%。
+
+若验收条件是至少 99% 的请求在 150 毫秒内成功，则至少需要 9,900 次按时成功，这组假设结果还差 50 次。快速拒绝能够缩短失败请求的等待，但不应计入成功吞吐。
+
+合并多个进程的数据时，应汇总相同边界的延迟直方图再计算分位数，而不是平均各进程的分位数。若验收窗口恰好是 150 毫秒，可直接设置对应的直方图桶，统计满足状态和时间条件的请求数。
+
+最后还需观察降压后的恢复过程。若监听队列已经排空，而连接池借出量持续不降，可以沿着未完成请求检查长事务、未关闭的流式响应和取消后仍运行的同步调用。只有在恢复阶段也能释放资源，下一轮容量比较才具有相同的起点。

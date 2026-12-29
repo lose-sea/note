@@ -1,383 +1,388 @@
 # LangChain 精确 Token 统计实战：流式计数、缓存命中与预算告警
 
-> 上个月线上值班，财务团队发来一张账单核对表：平台侧统计的总消耗比模型厂商账单少了 38%，其中流式对话接口偏差接近一半，开启提示词缓存后误差更是被拉大到两倍以上。
->
-> 预算告警明明配置了 80% 预警线，却直到超额停机才触发第一条通知。复盘下来，问题不在扣费单本身，而在 LangChain 调用链里 Token 统计口径、流式事件合并和缓存字段读取三处全部存在盲区。本文记录我从零重做一套精确统计与预算熔断链路的完整过程。
+假设一次流式请求返回了 1,000 个输入 Token 和 200 个输出 Token，其中 800 个输入 Token 命中缓存。这次调用的总量是 1,200，既不是把命中数再加一次得到的 2,000，也不是扣除命中数后的 400。
 
-在长会话、多租户和流式聊天场景下，Token 统计绝不是调用一次 `get_num_tokens` 就能搞定的小功能。它横跨请求入参构造、模型流式事件解析、提示词缓存计费、账单落库核对以及高并发下的额度预扣，每一个环节漏掉一步，账单就会失真。
+这三个数字对应不同的问题。上下文长度取决于模型处理的内容，费用取决于各类 Token 的单价，预算还要考虑尚未结束的调用。即使总量统计正确，缓存分类错误也会改变告警触发时间。
 
-这篇笔记不讲抽象概念，只分享我们在生产环境踩过的真实坑、落地的数据结构、可执行的代码片段以及压测后的参数取舍。
+在 LangChain 中，`AIMessageChunk` 记录流式响应的一部分，`usage_metadata` 表达适配器提供的用量。**收到内容、得到完整用量、确认最终费用是三个不同的时点**。账本需要分别记录这三种状态。
 
-## 一、告警失真背后的统计断层
+## 一、确定一次模型调用的计量边界
 
-### 1.1 账单翻倍的线上故障
+### 业务请求与模型请求
 
-故障发生在周三晚间高峰期，一个内部知识库客服租户连续发起长上下文流式对话。单次请求携带了 2.4 万 Token 的系统提示词和历史摘要，单日请求量大约 1.8 万次。
+一次检索问答可能包含查询改写、工具选择和答案生成。三次模型调用都消耗输入与输出，即使界面只展示最后一条消息，按最终回答统计也会漏掉前两次调用。
 
-到了次日对账，该租户的后台消耗只有厂商账单的六成左右。我们最初怀疑是某些异常请求绕过了回调，翻查网关日志后却发现请求量完全一致，真正的原因是统计逻辑拿错了数字字段。
+假设第一轮发送 600 个输入 Token，模型生成 40 个工具参数 Token。第二轮重新发送前一轮输入、工具参数和 360 个工具结果 Token。为简化计算，假设消息边界开销已包含在各项数字中。
 
-更糟糕的是，由于统计值偏低，预算告警始终停留在 64% 的“安全区间”，直到网关账户余额归零被供应商限流，业务方才知道额度早已击穿。
+第二轮输入为 `600 + 40 + 360 = 1,000`。若第二轮输出为 200，则两轮合计输入 1,600、输出 240。第一轮的 40 个 Token 先作为输出计费，再作为第二轮上下文计费，属于两次不同的处理。
 
-### 1.2 三类统计口径的漂移
+工具返回结果只有在实际送入模型时才形成该次输入。若检索返回十条记录，重排后仅保留两条，估算对象是最终序列化的两条记录。检索服务本身的调用费另列，不应换算成虚构的模型 Token。
 
-排查之后，我把所有偏差归为三类口径漂移。第一类是只统计了最终 `AIMessage` 的 `token_usage`，却忽略了流式模式下 LangChain 在不同版本里对 `AIMessageChunk` 的合并行为。
+### 区分三类计量证据
 
-第二类是把提示词前置输入和工具调用返回算成了固定常量，没有纳入每次追加的 `ToolMessage` 与检索片段。长对话里工具结果往往比用户问题大十倍，漏算后误差极为夸张。
+本地分词适合回答请求是否可能超过上下文限制。服务端用量适合解释某次调用处理了多少内容。供应商结算单则能反映合同折扣、阶梯价格和事后调整，两者未必逐项对应。
 
-第三类则是缓存字段未参与成本折算。不同模型厂商对命中缓存的输入 Token 给出不同倍率折扣，若继续按原价或按零价计算，核算结果必然南辕北辙。
+| 数据来源 | 可直接回答的问题 | 无法单独确认的事项 |
+| --- | --- | --- |
+| 本地分词器 | 已构造的文本包含多少编码单元 | 服务端模板、缓存命中与隐含开销 |
+| 流式内容分片 | 应用已接收哪些文本或工具参数 | 未送达的输出和完整计费用量 |
+| 响应中的用量字段 | 本次响应报告了哪些分项 | 缺失分项及账户级优惠 |
+| 供应商结算明细 | 指定账期内哪些项目产生费用 | 汇总行中每次请求的具体归属 |
 
-下表对比了我们调研并实测过的三种统计方案，最终选择以回调事件为主、本地分词兜底为辅的混合架构。
+请求发出前生成业务追踪号 `trace_id`，每次实际发送另分配 `attempt_id`。LangChain 的 `run_id` 标识一次运行，供应商请求号用于关联外部记录。四者的用途不同，不能假定存在一一对应关系。
 
-| 统计方案 | 数据来源 | 准确度 | 流式支持 | 缓存拆分能力 | 额外延迟 |
-| --- | --- | --- | --- | --- | --- |
-| 响应对象事后读取 | `AIMessage.response_metadata` | 中 | 合并易漏 | 仅限新版字段 | 无 |
-| 本地分词器估算 | `tiktoken` / 厂商 Tokenizer | 中低 | 全支持 | 无法识别 | 中等 |
-| 平台账单异步拉取 | 厂商 Usage API | 高 | 全支持 | 完整 | T+1 滞后 |
-| 自定义回调实时聚合 | `BaseCallbackHandler` + `usage_metadata` | 高 | 全支持 | 完整 | 极低 |
-| 网关代理层拦截 | LLM Gateway 计费中间件 | 高 | 全支持 | 完整 | 网络多一跳 |
+例如，SDK 在读取响应超时后自动重试，外层回调可能只出现一次结束事件。若需要逐次核对费用，应在能够观测实际发送的位置记录尝试，或显式管理重试。无法观测的内部尝试需要保留为对账盲区。
 
-综合延迟、实时性和可观测性，我们在应用侧引入自定义回调处理器，流式分片期间用轻量本地估算实时扣减，收到结束事件后再用厂商返回的精确用量做一次校准。
+## 二、识别流式分片中的用量语义
 
-## 二、回调钩子捕获流式用量
+### 汇总值与增量值
 
-### 2.1 同步与流式的数据差异
+`invoke` 返回完整消息时，可以检查消息上的标准化用量。`stream` 返回的是消息分片，部分集成需要显式开启用量回传。具体参数取决于模型接口与适配器版本，不能仅根据是否启用了流式输出判断。
 
-同步调用 `invoke` 时，模型返回体的 `response_metadata` 通常已经带有完整用量。但切到 `stream` 之后，前十几个分片中的 `usage_metadata` 往往是 `None`，真正的汇总数据有时出现在倒数第二个分片，有时只在 `on_llm_end` 事件里以聚合对象的形式出现。
+例如，支持流式用量的 `langchain-openai` 集成可通过 `stream_usage=True` 请求用量。兼容接口可能忽略此参数。验证时需要检查实际返回字段，而不是把参数被接受视为已经获得完整统计。
 
-LangChain 较新版本会把分片累加到最终的 `AIMessageChunk` 上，可一旦业务代码在 `for chunk in llm.stream(...)` 中提前 `break` 或发生客户端断连，最后几个分片根本不会到达应用层。
-
-因此不能在业务循环内部随手累加 `chunk.usage_metadata`，而应把统计职责收敛到 LangChain 的 `CallbackHandler` 生命周期里。即使调用被取消，`on_llm_error` 也能拿到已经消耗的中间状态。
-
-下面这张流程图概括了我们在生产环境落地的双阶段统计与对账闭环，后续每个章节都会展开其中一段关键链路。
+下图将预算预留放在发送之前。响应正常结束但缺少计费分项时，与连接中断一样进入待核对分支；只有证据充分的记录才参与正式结算。
 
 ```mermaid
 flowchart TD
-    A["请求进入网关"] --> B["估算 Prompt Token"]
-    B --> C["Redis Lua 原子预扣冻结"]
-    C --> D["LangChain 流式调用"]
-    D --> E["分片增量本地估算"]
-    D --> F["on_llm_end 返回 usage_metadata"]
-    F --> G["区分普通与缓存读写及输出"]
-    G --> H["写入 Kafka 明细落库"]
-    E --> I["中途断连按已生成结算"]
-    H --> J["ClickHouse 日对账与告警"]
-    I --> J
-    J --> K{"偏差是否超 1.5%"}
-    K -- 是 --> L["触发排障与人工核验"]
-    K -- 否 --> M["结算冻结并归档"]
+    A["构造消息并估算费用"] --> B{"预算允许预留吗"}
+    B -->|否| C["拒绝本次发送"]
+    B -->|是| D["登记尝试并调用模型"]
+    D --> E["接收内容和用量事件"]
+    E --> F{"用量完整且口径明确吗"}
+    F -->|是| G["按调用时的价格计算费用"]
+    F -->|否| H["保留预留并标记待核对"]
+    H -->|补齐证据| G
+    G --> I["原子结算并释放预留"]
+    I --> J["按账期核对费用差异"]
 ```
 
-### 2.2 自定义回调拦截用量
+假设连续三个事件的输出计数分别是 2、5、9。若字段表示截至当前的累计值，最终输出为 9；若字段表示各分片新增的数量，最终输出为 16。仅凭数字单调递增无法判断协议语义。
 
-我们封装了一个无状态路由层、有状态聚合层的回调类。它按 `run_id` 维护本次调用的累计输入输出字数，并在结束或出错时统一投递到消息队列，避免慢速数据库写入阻塞主链路。
+另一种协议只在结束时报告总量。最后一条用量分片可能没有正文，甚至出现在带有停止原因的分片之后。先过滤空内容或见到停止原因立即退出循环，都可能丢失这条记录。
 
-下面这段代码兼容 `usage_metadata` 与旧的 `token_usage` 两种结构，同时提取缓存命中字段。
+下面的离线样例假定事件已按序去重，空值表示协议允许的无用量事件。`complete` 表示已按协议确认收齐必要事件，不是仅凭迭代器退出推断的结果。
+
+```python
+def output_count(values, mode, complete):
+    counts = [n for n in values if n is not None]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise ValueError('invalid counter')
+    if not complete or not counts:
+        return None
+    if mode == 'delta':
+        return sum(counts)
+    if mode == 'snapshot':
+        if counts != sorted(counts):
+            raise ValueError('counter reset')
+        return counts[-1]
+    if mode == 'final' and len(counts) == 1:
+        return counts[0]
+    raise ValueError('unexpected stream')
+
+assert output_count([2, 5, 9], 'snapshot', True) == 9
+assert output_count([2, 5, 9], 'delta', True) == 16
+assert output_count([None, 0], 'final', True) == 0
+```
+
+该函数只处理单个输出计数器。输入和输出可能在不同事件上报，例如开始事件提供完整输入，后续事件提供累计输出。若直接用最后一份字典覆盖之前的记录，输入字段就会丢失。
+
+增量协议需要依赖事件序号或稳定的事件标识去重。两段文本完全相同并不说明发生重放，连续生成两个相同的词也可能是合法输出。缺少序号时，不能仅凭内容哈希删除重复片段。
+
+### 回调采集与异常退出
+
+若适配器已经按协议合并分片，`on_llm_end` 中的消息可作为统一采集点。回调与业务循环同时观察到同一份用量时，只能选取一份作为记账依据，另一份可用于排查映射差异。
+
+以下处理器限定为单输入、单候选的聊天调用。`emit` 代表应用提供的事件接收函数，按尝试号绑定到单次调用。`reported` 仅表示存在用量对象，后续仍需校验字段和价格。
 
 ```python
 from langchain_core.callbacks import BaseCallbackHandler
 
-class TokenLedgerCallback(BaseCallbackHandler):
-    def __init__(self, sink, tenant: str, model: str):
-        self.sink, self.tenant, self.model = sink, tenant, model
+class UsageObserver(BaseCallbackHandler):
+    def __init__(self, attempt_id, emit):
+        self.key = attempt_id
+        self.emit = emit
 
-    def on_llm_end(self, resp, *, run_id, **kw):
-        msg = resp.generations[0][0].message
-        u = msg.response_metadata.get("token_usage") or {}
-        um = getattr(msg, "usage_metadata", None)
-        if um:
-            d = um.get("input_token_details") or {}
-            u = {"in": um.get("input_tokens", 0),
-                 "out": um.get("output_tokens", 0),
-                 "cr": d.get("cache_read", 0),
-                 "cw": d.get("cache_creation", 0)}
-        self.sink.emit(run_id, self.tenant, self.model, u)
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        rows = response.generations
+        msg = None
+        if len(rows) == 1 and len(rows[0]) == 1:
+            msg = getattr(rows[0][0], 'message', None)
+        usage = getattr(msg, 'usage_metadata', None)
+        state = 'reported' if usage is not None else 'pending'
+        self.emit(self.key, str(run_id), state, usage)
+
+    def on_llm_error(self, error, *, run_id, **kwargs):
+        self.emit(self.key, str(run_id), 'pending', None)
 ```
 
-这里有个细节必须强调：`token_usage` 里的键名在不同适配器下可能是 `prompt_tokens` 也可能是 `input_tokens`。写入前一定要做归一化映射，否则下游 SQL 聚合时会出现大量 `NULL` 空值。
+回调可通过单次调用的 `config` 中的 `callbacks` 注册。若注册在整条链上，子调用也可能继承同一个处理器，此时固定的尝试号不再适用，需要建立子运行与实际发送记录的关联。
 
-还有一个容易漏掉的场景是异步流式回调的线程安全。如果多个并发请求共用一个回调实例，去重用的 `run_id` 必须显式隔离，最好在实例初始化时按请求绑定，避免高并发下把 A 会话的输入 Token 记到 B 租户头上。
+批量请求和多个候选答案需要先判断用量属于整批、单个输入还是单个候选。若接口只给出整批总量，将相同总量复制到每条候选会导致重复计费。分摊结果应单独标注分摊规则。
 
-## 三、拆解缓存命中的计费口径
+客户端停止读取不等于服务端停止生成。提前退出循环、进程终止或网络断开时，结束回调和错误回调都可能缺席。恢复任务应从发送前已持久化的尝试记录出发，而不是从回调日志推断有哪些请求。
 
-### 3.1 提示词缓存字段结构
+## 三、统一提示词缓存的读写口径
 
-开启提示词缓存后，一次请求的总输入 Token 会被拆成三部分：普通未命中输入、缓存读取命中、缓存写入成本。不同厂商返回的 JSON 字段嵌套层次差异很大，必须先原样落盘，再在解析层统一映射。
+### 总输入是否包含缓存
 
-下面是一段来自流式响应最后一个分片的真实元数据示例，包含缓存读写明细。
+缓存读取表示部分输入复用了已有计算，缓存创建表示部分输入用于建立缓存。两者仍然属于模型输入。归一化时需要先确认原始字段是总输入还是普通输入，再决定使用减法还是加法。
+
+下表限定在列出的接口结构。字段名相同并不保证含义相同，尤其是供应商原始响应和 LangChain 已转换过的消息之间，必须明确解析函数接收的是哪一层数据。
+
+| 数据结构 | 输入字段含义 | 普通输入的计算方式 |
+| --- | --- | --- |
+| OpenAI Chat Completions 原始用量 | `prompt_tokens` 包括缓存命中 | 减去 `prompt_tokens_details.cached_tokens` |
+| Anthropic Messages 原始用量 | `input_tokens` 表示缓存读写之外的输入 | 直接采用该值，另取读写数量 |
+| 已确认含读写的标准化用量 | `input_tokens` 表示总输入 | 减去互斥的 `cache_read` 与 `cache_creation` |
+
+以下两组假设数据表示相同的输入构成：普通输入 200、缓存读取 800、缓存写入 0。它们仅用于测试字段映射，不表示两个模型对同一段自然语言必然得到相同的分词结果。
 
 ```json
 {
-  "id": "msg_01J9X4K2A7F8",
-  "model": "claude-3-5-sonnet-20241022",
-  "usage": {
-    "input_tokens": 412,
-    "output_tokens": 286,
-    "cache_creation_input_tokens": 18400,
-    "cache_read_input_tokens": 5120
+  "chat_usage": {
+    "prompt_tokens": 1000,
+    "prompt_tokens_details": {"cached_tokens": 800},
+    "completion_tokens": 200
   },
-  "normalized_usage": {
-    "prompt_tokens": 23932,
-    "completion_tokens": 286,
-    "total_tokens": 24218,
-    "cache_read_tokens": 5120,
-    "cache_write_tokens": 18400,
-    "uncached_prompt_tokens": 412
+  "messages_usage": {
+    "input_tokens": 200,
+    "cache_read_input_tokens": 800,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 200
   }
 }
 ```
 
-请注意，Anthropic 协议里的 `input_tokens` 通常**不包含**缓存读写部分，而 OpenAI 协议的 `prompt_tokens` 往往把缓存命中包含在内，同时用 `prompt_tokens_details.cached_tokens` 单独标出。适配器层如果不做统一，直接相加就会重复计数。
-
-### 3.2 分模型成本折算公式
-
-为了避免每次改价都改代码，我们把单价做成配置表，计算公式固定为四项加权求和：未命中输入乘标准价、缓存读取乘折扣价、缓存写入乘写入倍率、输出乘输出单价。
-
-公式看似简单，但缓存写入倍率常被忽略。以 Anthropic 为例，5 分钟缓存写入按 1.25 倍输入价计费，1 小时缓存写入高达 2 倍；OpenAI 的自动缓存读取则按 0.5 倍计费；DeepSeek 上下文硬盘缓存命中约为标准输入价的 0.1 倍。
-
-| 模型/协议族 | 输入标准倍率 | 缓存命中倍率 | 缓存写入倍率 | 输出倍率 | 关键返回字段 |
-| --- | --- | --- | --- | --- | --- |
-| Claude 3.5 / 3.7 Sonnet | 1.0 | 0.1 | 1.25（短缓存） | 5.0 | `cache_read_input_tokens` |
-| Claude 长缓存 1h | 1.0 | 0.1 | 2.0 | 5.0 | `cache_creation_input_tokens` |
-| OpenAI GPT-4o 系列 | 1.0 | 0.5 | 1.0（自动） | 3.0 | `prompt_tokens_details` |
-| DeepSeek V3 缓存版 | 1.0 | 0.1 | 1.0 | 2.0 | `prompt_cache_hit_tokens` |
-| Gemini 1.5 Pro | 1.0 | 0.25 | 1.0（按存储另算） | 2.5 | `cached_content_token_count` |
-
-如果早期没有按模型区分倍率，仅把缓存命中当成普通输入，高命中场景下费用会被高估 5 到 10 倍；反之若把缓存写入当零元，账单又会阶段性地大幅低估。
-
-我们在一个真实客服项目上做过七周对照：同一批 2,000 条长对话，只把命中倍率从 1.0 修正为 0.1、把缓存写入按 1.25 计费后，月度对账误差从正 41% 回到 0.8% 以内。单价表也会随供应商季度调整而变化，因此必须记录生效时间窗口。
-
-## 四、流式首包前的精准兜底估算
-
-### 4.1 首块到达前的增量估算
-
-真实体验里，用户最反感的是“扣费无提示”或“聊到一半突然弹窗说额度不足”。如果必须等整轮回答结束拿到 `on_llm_end` 才扣减额度，高并发下几十个并发请求可能同时穿透同一份剩余预算。
-
-我的做法是双阶段记账：调用模型前先同步估算输入侧 Token 并做预冻结；流式输出过程中按每秒约一次的频率更新已生成字符数并折算输出开销；结束后用真实用量结算冲销临时冻结。
-
-针对多模态与中文混合文本，我们经验性地采用分层估算策略：纯中文约每 1 字折合 0.65 Token，中英混排取宽松上限，代码块与 JSON 字符串按每 3.2 字符折合 1 Token 处理，最后额外加 4% 安全冗余。
-
-### 4.2 避免重复累加的合并键
-
-流式输出过程中，很多模型会分片推送工具调用参数，同一个 `tool_call_id` 的参数片段并不是完整文本覆盖，而是增量拼接。如果统计回调把每个分片的 `content` 和 `tool_calls` 都独立相加，最终字数会虚高两三倍。
-
-我们在一次线上故障里就吃过这个亏：一个带四轮检索的工具代理，把每轮分片累计后，单次请求被记成 9.6 万 Token，实际账单只有 3.1 万。后来明确一条铁律：分片阶段只做心跳级预检，绝不把中间增量当最终结果写进账本。
-
-下面这段兜底估算逻辑只保留最终结算口，当厂商已经返回精确 `usage_metadata` 时，以精确值为准，仅当厂商缺字段或流中途取消时回退到本地计数。
+统一后的四元组按普通输入、缓存读取、缓存创建、输出排列。示例只处理这两类完整结构，直接索引必需字段。字段缺失时由调用方捕获异常并转入待核对状态，不自动套用另一套协议。
 
 ```python
-import re
+def checked(*parts):
+    if any(type(x) is not int or x < 0 for x in parts):
+        raise ValueError('invalid usage')
+    return parts
 
-CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-CODE_RE = re.compile(r"(?:`{3})[\s\S]*?(?:`{3})")
-
-def estimate_tokens(text: str, safety: float = 1.04) -> int:
-    if not text:
-        return 0
-    code_units = sum(len(m) for m in CODE_RE.findall(text))
-    plain = CODE_RE.sub("", text)
-    cjk = len(CJK_RE.findall(plain))
-    base = cjk * 0.65 + (len(plain) - cjk) * 0.30 + code_units * 0.32
-    return int(base * safety) + 12
-
-def reconcile_usage(estimated: int, reported: dict) -> dict:
-    exact = reported.get("prompt_tokens") or reported.get("input_tokens")
-    if exact and exact > 0:
-        return {"prompt_tokens": exact, "source": "provider_exact"}
-    return {"prompt_tokens": estimated, "source": "local_estimate"}
+def normalize(kind, u):
+    if kind == 'chat_usage':
+        total, read = checked(u['prompt_tokens'],
+                              u['prompt_tokens_details']['cached_tokens'])
+        return checked(total - read, read, 0, u['completion_tokens'])
+    if kind == 'messages_usage':
+        return checked(u['input_tokens'], u['cache_read_input_tokens'],
+                       u['cache_creation_input_tokens'], u['output_tokens'])
+    raise ValueError('unsupported schema')
 ```
 
-上线后跟踪了 7 天抽样数据，这套兜底估算对中文长文本的误差控制在正负 8% 以内，足以支撑毫秒级预扣。而最终账单对账永远以 `provider_exact` 记录为准。
+第一种结构中的写入量记为零，前提是该计价方案没有单列写入项目。若缓存读取为 1,100 而总输入仅为 1,000，函数会拒绝负的普通输入。把负数截断为零反而会掩盖字段冲突。
 
-## 五、多租户成本归集与数据落表
+并非所有输入明细都互斥。音频 Token 可能按内容类型分类，缓存 Token 则按处理方式分类。同一段音频可能同时属于两类，只有协议提供交叉分项时，才能按组合单价准确拆分。
 
-### 5.1 明细表与聚合维度设计
+输出侧也存在类似关系。若推理 Token 已计入输出总量，且两者按相同价格结算，推理数量只能用于解释输出构成。再次乘价相加会重复计费；若两者价格不同，则应先拆出非推理部分。
 
-为了保证账单可追溯，我们没有把单次调用明细只塞进 MySQL 单表。日增调用超过千万级后，单表写入很快拖垮在线库。最终采用原始事件进 Kafka、ClickHouse 落明细、PostgreSQL 保存配额与配置的分层架构。
+### 缓存命中率的分母
 
-明细表至少保留八个关键维度：请求追踪号、租户标识、项目标识、模型名称、业务场景、输入输出与缓存分项、单价版本以及状态标记。
+按数量计算的命中率为缓存读取总量除以总输入量。按请求计算的命中率为发生过缓存读取的请求数除以请求数。前者反映复用规模，后者反映覆盖范围，两者对长输入的敏感程度不同。
 
-这里特别提醒：单价版本必须随明细固化。哪怕三个月后厂商调价，历史日期的账单也必须按当时的单价复算，否则跨月调账会永远对不平。
+假设一条请求读取 800 个缓存 Token，总输入为 1,000；另一条请求输入 9,000，没有命中。请求命中率为 50%，按数量计算只有 `800 / 10,000 = 8%`。直接平均单次命中比例得到的 40% 不代表整体复用率。
 
-### 5.2 缓存命中率的核对查询
+若部分请求没有缓存明细，统计时应同时公布可观测样本的覆盖率。将未知值替换成零，会让适配器升级造成的字段缺失看起来像缓存失效。总输入为零时，比例没有定义，应返回空值。
 
-财务每天早间会拉取前一天的算力成本日报，技术侧还需要按租户检查缓存命中率是否异常跌落。缓存命中率一旦下降超过 15 个百分点，往往意味着系统提示词被动态插入了时间戳或随机请求号，导致缓存键彻底失效。
+## 四、从用量分项计算请求成本
 
-下面这条 ClickHouse 聚合 SQL 用于同时计算单租户的 Token 结余、缓存命中率与估算误差。
+### 计价单位与舍入时点
+
+假设普通输入、缓存读取、缓存写入、输出的价格分别为每百万 Token 2、0.5、2.5、8 美元。这是便于复算的假设价目表，不对应特定型号。写入单价表示完整价格，而非在普通输入价上再加的附加费。
+
+开头的请求包含普通输入 200、缓存读取 800、输出 200。按微美元计算，三项费用为 400、400 和 1,600，合计 2,400 微美元，即 0.0024 美元。若忽略缓存折扣，费用会被算成 3,600 微美元。
+
+每百万 Token 的美元单价在数值上等于每个 Token 的微美元单价。示例使用十进制数保留小数，并在计算预留时向上取整。正式账单的舍入时点由计价合同决定，不沿用预留规则。
+
+```python
+from decimal import Decimal, ROUND_CEILING
+
+rates = tuple(map(Decimal, ('2', '0.5', '2.5', '8')))
+
+def cost_micro(parts, prices=rates):
+    if len(parts) != 4 or len(prices) != 4:
+        raise ValueError('expected four categories')
+    if any(not p.is_finite() or p < 0 for p in prices):
+        raise ValueError('invalid rate')
+    return sum(n * p for n, p in zip(checked(*parts), prices))
+
+bill = cost_micro((200, 800, 0, 200))
+assert bill == 2400
+hold = cost_micro((0, 0, 1000, 500))
+assert hold.to_integral_value(rounding=ROUND_CEILING) == 6500
+```
+
+若两次调用各产生 0.5 微美元，逐笔向上取整后合计为 2 微美元，先汇总再取整则为 1 微美元。保存未舍入金额及其单位，可以区分金额差异究竟来自分词、价格还是舍入规则。
+
+价格记录至少需要关联供应商、模型版本、服务等级、币种和生效区间。若按长上下文分档，还要保存选档依据。跨越阈值后整次请求换价与仅超出部分换价是两种不同公式。
+
+### 缓存写入的回本条件
+
+假设一段固定前缀包含 800 个 Token。没有缓存时，每次处理该前缀需要 1,600 微美元。首次写入需要 2,000 微美元，比普通输入多 400；之后每次完整命中需要 400，节省 1,200。
+
+在这个例子中，一次写入加一次读取共花费 2,400 微美元，两次普通输入则为 3,200。若缓存过期前没有复用，写入反而增加成本。比较对象应限定为相同前缀，避免输出长度波动干扰判断。
+
+更一般地，设普通、写入和读取单价为 `P`、`W`、`R`，一次写入后命中 `k` 次。在前缀长度不变且无存储费时，产生净节省的条件是 `k × (P − R) > W − P`。当读取价不低于普通价时，增加读取次数不会产生读取折扣。
+
+若接口同时提供短期与长期缓存，写入总量只能用于核对数量。两种有效期的价格不同时，需要分别取得写入分项。只知道合计值时，可按最低价和最高价计算费用区间，但不能确定唯一结算金额。
+
+## 五、在发送前估算并预留额度
+
+### 输入估算的适用范围
+
+本地估算应针对最终请求，包括系统消息、保留的历史轮次、检索片段、工具定义及消息边界。对原始问题单独分词只能测量问题本身，无法推断经过模板渲染后的完整输入。
+
+使用 `get_num_tokens_from_messages` 时需要核对具体模型实现是否覆盖工具定义和多模态内容。图片可能按尺寸与切片计量，音频可能按时长或专用编码计量。附件地址的文本长度不能代表附件的处理成本。
+
+流式文本也不适合逐片分词后直接相加。分词器可能把跨分片的相邻字符编码为一个单元，分别编码会改变边界。下面用一个只识别 `ab` 的简化编码器说明这种差异，不依赖特定模型词表。
+
+```python
+def toy_count(text):
+    return len(text.replace('ab', 'X'))
+
+chunks = ['a', 'b', 'ab']
+assert sum(map(toy_count, chunks)) == 3
+assert toy_count(''.join(chunks)) == 2
+```
+
+工具参数还涉及另一类边界。若接口按工具索引交错发送参数增量，应先按候选和工具索引分组，再按序拼接。同一调用的标识可能只出现在首片，不能把后续缺少标识的片段当作新工具。
+
+为评估估算偏差，可在同一模型版本下分别抽取纯文本、工具调用和图文请求，计算服务端输入减去本地估算的差值。正值表示低估，负值表示高估。预算保护更关注低估一侧，而非正负抵消后的平均值。
+
+### 费用上界与并发准入
+
+假设输入最多 1,000 个 Token，三类输入互斥，最高单价为每个 2.5 微美元。模型端设置的输出上限为 500，且覆盖全部收费输出。没有其他费用时，本次预留为 `1,000 × 2.5 + 500 × 8 = 6,500` 微美元。
+
+该计算没有预先兑现缓存折扣，因为发送时尚不知道缓存是否有效。若模型不支持单独收费的缓存写入，最高适用输入价可改为 2。此时相同输入和输出上限只需预留 6,000 微美元。
+
+只有输入数量有可靠上界、输出限制确实生效且所有收费项目均已覆盖时，预留才构成费用上界。使用分词估算加经验余量只能降低超支概率，不能证明实际账单一定低于预算。
+
+假设账户剩余 10,000 微美元，两次并发调用各需预留 6,500。若两次读取余额都发生在写入之前，可能同时通过检查。原子更新让第二次检查看到剩余的 3,500，从而拒绝第二次发送。
+
+以下 PostgreSQL 语句假设账户按租户和账期唯一，金额字段均非空且非负。参数依次为租户、账期、预留金额和尝试号。预留表对尝试号设置唯一约束，重复插入触发整条语句回滚。
 
 ```sql
-SELECT tenant_id, model_name,
-       sum(prompt_tokens) AS total_prompt,
-       sum(completion_tokens) AS total_completion,
-       sum(cache_read_tokens) AS cache_hit_tokens,
-       round(sum(cache_read_tokens) / nullIf(sum(prompt_tokens), 0), 4) AS hit_rate,
-       round(sum(cost_usd), 4) AS cost_usd,
-       avgIf(abs(prompt_tokens - est_prompt) / est_prompt,
-             source = 'provider_exact') AS est_err
-FROM llm_usage_events
-WHERE event_date = today() - 1
-GROUP BY tenant_id, model_name
-HAVING hit_rate < 0.20 OR cost_usd > 50
-ORDER BY cost_usd DESC
-LIMIT 50;
+WITH accepted AS (
+    UPDATE budget
+       SET reserved = reserved + $3
+     WHERE tenant_id = $1 AND period_id = $2
+       AND $3 > 0 AND spent + reserved + $3 <= cap
+    RETURNING tenant_id, period_id
+)
+INSERT INTO holds (tenant_id, period_id, amount, attempt_id, state)
+SELECT tenant_id, period_id, $3, $4, 'held'
+FROM accepted
+RETURNING attempt_id;
 ```
 
-这个查询在单日 4000 万条明细上执行耗时约 0.9 秒。配合定时任务，每日 09:10 自动把异常租户推送至企业微信值班群。
+只有返回新记录且事务提交成功后才允许发送。若数据库连接在提交时断开，应先按尝试号查询原记录。重复请求命中已有预留并不表示可以再次发送，发送权限还需通过一次性的状态转换领取。
 
-## 六、分级预算阈值与原子扣减
+这里不能简单追加 `ON CONFLICT DO NOTHING`。若账户已经增加预留而插入冲突被忽略，事务仍可能成功提交，造成账户预留大于明细合计。重复事件必须连同账户变动一起处理。
 
-### 6.1 预警黄色与熔断红色
+## 六、结算状态与分级预算告警
 
-仅仅有一个“超额停机”的阈值太粗暴。业务停机意味着用户投诉，不拦截又意味着账单失控。我在实际系统里把预算拆成四级：80% 黄色预警、90% 限速降级、100% 只读限制、120% 紧急熔断并转人工审批。
+### 预留释放与迟到事件
 
-预警阶段只发通知不改体验，同时建议租户切换便宜模型或清理历史上下文；90% 阶段对非核心场景强制把输出上限从 4096 降到 1024；100% 后仅允许管理员会话和诊断接口调用；120% 才触发彻底阻断。
+账户可用额度等于限额减去已结算金额和未释放预留。结算时应释放整笔原预留，同时增加实际费用。若只释放预留与实际费用的差额，再把实际费用加到已结算金额，就会重复占用额度。
 
-| 预算水位 | 触发条件 | 模型路由动作 | 并发与输出限制 | 通知渠道 |
-| --- | --- | --- | --- | --- |
-| 80% 预警 | 月度已用 ≥ 80% | 保持原模型 | 不限制 | 邮件 + 企微群 |
-| 90% 限速 | 月度已用 ≥ 90% | 非核心降级小模型 | 并发减半，输出≤1024 | 企微 + 短信 |
-| 100% 只读 | 月度已用 ≥ 100% | 仅管理员模型可用 | 普通租户拒流 | 值班电话 |
-| 120% 熔断 | 月度已用 ≥ 120% | 全局阻断该租户 | 强制拒绝并审计 | 电话 + 工单 |
-| 95% 保底 | 小时峰值 ≥ 95% | 触发缓存预热检查 | 限制单请求上限 | 值班群 |
+沿用前述账户，预留后可用额度为 3,500。实际费用为 2,400 时，释放 6,500 并记入 2,400 后，可用额度恢复到 7,600。此时再次收到相同结束事件，三个余额字段都不应变化。
 
-阈值的设定需要预留 15% 到 20% 的浮窗。因为从模型返回分片到异步账单落库天然存在几秒到数分钟的延迟，指望异步聚合结果做硬拦截，一定会在高并发瞬间超卖。
+下面的操作在同一事务内先锁定账户，再变更预留。参数 `$4` 为已校验的实际金额。账户与预留之间需要外键约束，所有修改路径遵循相同的锁定顺序，避免并发操作以相反顺序等待。
 
-### 6.2 原子预扣与并发防超卖
+```sql
+BEGIN;
+SELECT 1 FROM budget
+WHERE tenant_id = $1 AND period_id = $2 FOR UPDATE;
 
-真正的硬限额必须放在 Redis。每次请求进入模型网关前，先用 Lua 脚本做一次“检查并预扣”：按预估输入加最大输出配额扣除冻结额度，若余额不足直接快速失败，返回标准的额度不足错误码。
-
-下面这段 Lua 脚本保证了多条并发请求下的原子性，避免了先 GET 再 DECR 导致的竞态超卖问题。
-
-```lua
--- KEYS[1]: budget key, ARGV[1]: reserve tokens, ARGV[2]: hard limit
-local used = tonumber(redis.call('HGET', KEYS[1], 'used') or '0')
-local reserved = tonumber(redis.call('HGET', KEYS[1], 'reserved') or '0')
-local limit = tonumber(ARGV[2])
-local need = tonumber(ARGV[1])
-if used + reserved + need > limit then
-  return {0, used, reserved}
-end
-redis.call('HINCRBY', KEYS[1], 'reserved', need)
-redis.call('EXPIRE', KEYS[1], 2678400)
-return {1, used, reserved + need}
+WITH closed AS (
+    UPDATE holds SET state = 'settled', actual = $4
+    WHERE tenant_id = $1 AND period_id = $2 AND attempt_id = $3
+      AND state IN ('sent', 'pending') AND $4 >= 0
+    RETURNING amount
+)
+UPDATE budget AS b
+SET reserved = b.reserved - c.amount, spent = b.spent + $4
+FROM closed AS c
+WHERE b.tenant_id = $1 AND b.period_id = $2
+RETURNING b.spent, b.reserved;
+COMMIT;
 ```
 
-请求正常结束时，再调用第二段脚本合并“扣减实际用量”与“释放冻结差额”。为防止进程崩溃导致冻结额度永久占坑，每个预扣键同时记录时间戳，后台另有定时任务清理超过 10 分钟未结算的孤儿冻结。
+更新零行时，需要区分重复结算、尝试号不存在和状态不合法。若已结算金额与新证据不同，不能直接覆盖旧值。可用独立调整记录保存原金额、新金额、差额和外部凭证号，并按凭证号去重。
 
-```python
-import time
+预留超时仅表明缺少终态证据。确认尚未发送的记录可以取消；已发送但结果未知的记录应进入待核对状态。若供应商仅提供账户汇总账单，无法可靠分配的差额应单列，不宜任意归给最后一个请求。
 
-class BudgetGuard:
-    def __init__(self, redis, limit: int):
-        self.r, self.limit = redis, limit
-        self.lua = redis.register_script(RESERVE_LUA)
+为防止长时间占用额度，待核对记录可按年龄分组，分别统计笔数和预留金额。达到复核期限后，依据可查询的请求状态、账单覆盖范围和风险政策处理，不能依靠自动删除账户键来释放单笔预留。
 
-    def reserve(self, t: str, prompt: int, cap: int) -> int:
-        need = prompt + min(cap, 2048) + 64
-        ok, used, rsv = self.lua(keys=[f"b:{t}"], args=[need, self.limit])
-        if not ok:
-            raise PermissionError(f"quota_exceeded {used}/{rsv}")
-        self.r.zadd("inflight", {f"{t}:{time.time()}": time.time() + 600})
-        return need
+### 区分已用和占用水位
 
-    def settle(self, t: str, frozen: int, actual: int) -> None:
-        k, p = f"b:{t}", self.r.pipeline(transaction=True)
-        p.hincrby(k, "reserved", -frozen)
-        p.hincrby(k, "used", actual)
-        p.execute()
-```
+已用水位按已结算费用除以预算计算，占用水位则把未释放预留也计入分子。两者相差较大时，可能存在长时间运行的请求、过宽的输出上限或用量回传缺失，不一定代表费用突然上涨。
 
-这条链路改造完毕后，我们做了一次 500 QPS 的压测：99 分位网关延迟只增加了 3.2 毫秒，月度超额泄漏率从 38% 压到了 0.5% 以内。
+下表给出一组假设策略。各区间按占用水位互斥划分，适用于预算为正的账户。无论当前处于哪一档，新请求都必须满足加入预留后不超过限额的条件。
 
-## 七、六个高频坑与排障复盘
-
-哪怕架构图画得很清晰，落地时依然踩了不少隐蔽的坑。下面这六个坑在我们的代码评审和故障复盘中反复出现，特别值得在联调阶段逐一排查。
-
-| 高频坑 | 典型现象 | 根因分析 | 修复与规避措施 |
-| --- | --- | --- | --- |
-| 只算最终块忽略中间工具块 | 多轮 Agent 统计少 30% | 仅监听 `on_chain_end` | 在 LLM 与工具层统一挂载回调 |
-| 缓存输入重复相加 | 开通缓存后费用虚高两倍 | 适配器字段口径未统一 | 强制拆出 `uncached_prompt` 字段 |
-| 断连未释放预扣 | 客户端刷新后额度凭空减少 | 未注册取消与异常释放 | 记录冻结 TTL，定时清理孤儿键 |
-| 提示词带时间戳破坏缓存 | 命中率长期低于 5% | 动态时间写入系统提示词 | 动态变量移出缓存前缀区 |
-| 异步落库丢失上下文 | 并发高时租户归错账 | 全局变量存放租户 ID | 用 `RunnableConfig` 透传元数据 |
-| 仅按字符数估中文 | 账单偏差达 1.8 倍 | 代码与中文字节分布不同 | 分类型估算并保留 4% 冗余 |
-
-针对第四条“提示词带时间戳破坏缓存”，我印象最深。早期我们把“当前时间是 2026 年几月几日几点”放在系统提示词第一段，结果每次请求前缀都变，缓存命中率稳定在 0.3%。
-
-把动态时间挪到用户消息末尾之后，同一租户的缓存命中率两天内跳升到 76%，对应输入成本直接下降了一半以上。这条经验后来成了我们接入任何新模型的必查项，新模型上线前先跑 200 次重复长提示词，验证前缀缓存真的生效。
-
-另外，异步落库归错租户也是隐蔽杀手。在 FastAPI 和 Celery 混用环境里，如果回调通过 `ContextVar` 读租户 ID，但回调实际在子线程或异步任务池中执行，读出来的可能是默认值。正确做法是通过 `config={"metadata": {"tenant_id": tenant}}` 透传。
-
-## 八、上线前检查清单与灰度步骤
-
-### 8.1 压测对账与沙箱校验
-
-任何计费或统计相关改动，绝对不能在线上直接切全量。我们固定执行三步校验：先离线用历史请求样本回放，对比新旧算法差值；再在沙箱用真实厂商账单跑 24 小时日对账；最后灰度 5% 流量观察指标。
-
-对账时重点关注三个字段的绝对误差率：总输入 Token、总输出 Token、缓存读取 Token。单项误差超过 1.5% 就需要停下来定位字段映射，千万不要用“大概差不多”糊弄过去。
-
-还有一个实用的小脚本，每天凌晨定时比对本地账本与厂商导出账单的差值，一旦绝对值超过阈值立即退出非零状态码并触发告警。
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-YESTERDAY=$(date -d "yesterday" +%F)
-LOCAL=$(sqlite3 ledger.db "SELECT SUM(total_tokens) FROM usage WHERE day='${YESTERDAY}';")
-VENDOR=$(cat "/data/bills/vendor_${YESTERDAY}.num")
-DIFF=$(( LOCAL - VENDOR ))
-ABS_DIFF=${DIFF#-}
-RATE=$(awk -v d="$ABS_DIFF" -v v="$VENDOR" 'BEGIN { printf "%.4f", d/v }')
-echo "[${YESTERDAY}] local=${LOCAL} vendor=${VENDOR} diff=${DIFF} rate=${RATE}"
-if awk -v r="$RATE" 'BEGIN { exit !(r > 0.015) }'; then
-  echo "ERROR: token reconciliation drift exceeded 1.5%" >&2
-  exit 2
-fi
-```
-
-注意脚本里使用了 `date -d "yesterday"`，在 Debian 容器可以正常运行；如果部署在 Alpine 或 macOS 上要改为对应 BSD 语法，建议在 CI 镜头上先跑一次 dry-run。
-
-### 8.2 灰度切流与回滚预案
-
-灰度期间我们采用影子记账模式：新链路只计算并写入旁路表，不直接参与预算熔断，先跑满 48 小时确认零毛刺，再把 `enforce_budget` 开关从 `false` 切到 `true`。
-
-熔断开关和影子记账配置统一收在一份外部 YAML 中，通过配置中心热更新，遇到异常可以在 30 秒内回滚到旧口径，不需要重新发版。
-
-```yaml
-token_accounting:
-  mode: shadow          # shadow | enforce
-  reconcile_interval_s: 60
-  estimate_safety_factor: 1.04
-  reserve_ttl_seconds: 600
-  model_rates:
-    claude-3-5-sonnet:
-      input: 3.0
-      cache_read: 0.3
-      cache_write: 3.75
-      output: 15.0
-    gpt-4o:
-      input: 2.5
-      cache_read: 1.25
-      cache_write: 2.5
-      output: 10.0
-  alerts:
-    yellow_ratio: 0.80
-    throttle_ratio: 0.90
-    hard_stop_ratio: 1.00
-    emergency_ratio: 1.20
-```
-
-配置发布前必须做结构校验：单位统一按“美元每百万 Token”，缺少字段直接拒绝下发，避免一次拼写错误把所有模型的单价默认成零。
-
-下面把上线前必须逐项勾选的检查点整理成清单，每次发布计费相关代码时对照执行。
-
-| 检查项 | 验收标准 | 验证方式 |
+| 当前占用水位 | 新请求处理 | 告警内容 |
 | --- | --- | --- |
-| 流式正常结束 | 输出与输入 Token 与厂商误差 ≤1.5% | 抽样 50 条长对话对账 |
-| 流式中途断连 | 已生成 Token 可入账且释放冻结 | 客户端强杀连接复测 |
-| 缓存命中识别 | 命中/写入分项非零且成本倍率正确 | 重复长前缀调用两次核对 |
-| 多工具多轮调用 | 每轮工具返回均计入输入侧 | Agent 五轮循环压测 |
-| 预算并发防超卖 | 200 并发压测无超额放行 | Redis Lua 原子验证 |
-| 异步落库租户归属 | 100% 事件带正确 `tenant_id` | 随机抽检明细表无空值 |
-| 告警降级策略 | 四级阈值按预期触发且可回滚 | 模拟账单水位演练 |
-| 对账定时任务 | 差值超 1.5% 能稳定退出告警 | 人为灌入脏数据验证 |
+| 低于 80% | 按原参数计算预留 | 记录已用与预留的构成 |
+| 80% 至不足 90% | 保持原路由 | 通知剩余额度及待核对金额 |
+| 90% 至不足 100% | 可下调非关键请求的输出上限并重新估价 | 记录限制前后的上限 |
+| 达到或超过 100% | 拒绝新增收费调用，继续处理结算 | 区分预留占满与实际超支 |
 
-整套精确统计体系跑稳之后，最直观的变化不是多了几条监控图表，而是财务再也没在早会上追问“为什么这个月又对不上账”。工程上把每一笔消耗都做成可回溯的账本，团队才敢放心开启缓存、放开长上下文和引入 Agent 多轮编排。
+假设限额为 100,000，已用 76,000，预留 15,000，则占用水位为 91%，但已用水位只有 76%。如果这批预留对应的实际费用为 3,000，结算后占用回落到 79%，并没有发生费用退款。
+
+告警可按租户、账期、阈值和进入该区间的次数生成唯一事件。恢复线略低于触发线能减少阈值附近的反复通知。例如占用达到 80% 触发，降至 75% 以下再允许下一次触发。
+
+通知状态与额度判断需要分开。即使邮件发送失败，数据库中的准入条件仍应生效。限额为零的账户应明确表示禁止消费或另设无限额标志，避免用除零后的默认比例决定放行。
+
+## 七、核对账期差异与计量覆盖率
+
+### 明细归属与汇总查询
+
+账本明细应保存可信的租户标识、尝试号、供应商账户、实际模型、价格版本、请求时间及用量来源。异步消费者从事件中读取这些字段，不依赖处理线程恰好保留发起请求时的上下文。
+
+原始用量可以采用字段白名单保存，排除提示词正文、工具参数和鉴权信息。保留接口类型、适配器版本及解析规则版本，能够在字段含义发生变化后重新解释旧记录，而不必长期存储完整对话。
+
+下面的 PostgreSQL 查询假设 `usage_current` 每次尝试只有一行，缺失用量保持为空。`input_total` 包含缓存读写，`cache_read` 为零表示已确认没有命中。统计范围采用左闭右开的结算时间窗口。
+
+```sql
+SELECT tenant_id, model_id,
+       count(*) AS attempts,
+       count(*) FILTER (WHERE state = 'pending') AS pending,
+       count(cache_read) FILTER (WHERE input_total IS NOT NULL) AS covered,
+       sum(cache_read) FILTER (WHERE input_total IS NOT NULL)::numeric
+         / NULLIF(sum(input_total) FILTER (WHERE cache_read IS NOT NULL), 0)
+         AS read_ratio,
+       sum(actual_micro) FILTER (WHERE state = 'settled') AS billed_micro
+FROM usage_current
+WHERE billing_time >= $1 AND billing_time < $2
+GROUP BY tenant_id, model_id;
+```
+
+如果待核对记录还没有结算归属时间，它不会出现在上述窗口中。另按发送时间统计未决请求，才能发现跨日后仍然缺少用量的尝试。两个窗口用于回答不同问题，不能把两份结果直接相加。
+
+核对跨月调用时，例如请求在月底最后一分钟发送、次月第一分钟结束，预留应从原账户释放。若合同按完成时间计费，实际费用可能归入新账期，需要在同一事务中按固定顺序锁定两个账户。
+
+### 差异定位与边界检验
+
+对账前先统一供应商账户、模型范围、时区、币种和税费口径。若本地记录的是折扣前用量费用，而账单包含抵扣券和税款，应先列出调整项，再比较可比金额。总额相同也不能替代分项核对。
+
+假设供应商记录输入 10,000、输出 2,000，本地记录输入 10,200、输出 1,800。两边合计均为 12,000，但输入多计 2%，输出少计 10%。按普通输入价 2 和输出价 8 计算，本地少计 1,200 微美元。
+
+相对差异可按绝对差额除以供应商确认值计算。供应商确认值为零时，直接检查本地是否非零；账单尚未生成时则标记数据未到。零费用、缺少数据和费用完全一致是三种不同结论。
+
+以下测试可使用固定事件序列和独立的测试账期执行。每项同时检查明细状态和账户余额，避免只检查函数返回值而遗漏重复写入或预留未释放的问题。
+
+| 测试输入 | 预期结果 | 核对重点 |
+| --- | --- | --- |
+| 正文结束后追加空内容用量片 | 采集一次完整用量 | 空正文不触发提前退出 |
+| 累计输出依次为 2、5、9 | 最终输出为 9 | 不与回调汇总再次相加 |
+| 总输入 1,000，缓存读取 1,100 | 拒绝归一化 | 保留异常字段等待核对 |
+| 预留 6,500 后断连，随后补报 2,400 | 先待核对，再结算一次 | 可用额度净减少 2,400 |
+| 余额 10,000，两笔各预留 6,500 | 无其他变动时仅一笔成功 | 账户预留与明细合计相等 |
+| 已结算事件重复投递 | 已用金额不变 | 不生成第二笔扣款 |
+
+解析规则变更时，可以让新旧规则读取同一批脱敏事件，分别输出普通输入、缓存读取、缓存创建和输出。保持价格版本不变即可隔离字段映射差异；随后固定分项、替换价目表，才能独立评估调价影响。
+
+最终核对有两条独立依据：每笔可解释的费用都能追溯到用量分项和生效价格，每笔未释放预留都能追溯到尚未关闭的尝试。前者解释账单金额，后者解释当前还有多少预算可以使用。

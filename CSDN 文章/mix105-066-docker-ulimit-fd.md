@@ -1,351 +1,392 @@
 # Docker 文件句柄与内核参数实战：sysctl 调优与高并发排障
 
-> 晚高峰 8 点 42 分，支付网关在 12,000 QPS 下突然刷屏 `accept4() failed (24: Too many open files)`。
-> 我们排查了连接池、内核队列和日志盘，最后才发现容器里的 `nofile` 只有 1024，宿主机配好的 sysctl 根本没传进去。
-> 这篇文章复盘我从那次故障总结出的 Docker 句柄限制链路、sysctl 调优取舍、巡检脚本与上线检查清单，帮你少走弯路。
+Linux 上的反向代理报出 `accept4() failed (24: Too many open files)` 时，监听套接字可能仍然有效。失败的是下一步：内核要为刚接收的连接分配一个新的文件描述符，调用进程却没有可用的编号。
 
-## 一、一次句柄耗尽事故复盘
+同一时刻，已经建立的连接仍可能正常传输数据，已有日志文件也可能继续写入。只检查存量请求的延迟，容易漏掉新连接失败。区分这两类请求，是判断故障范围的第一步。
 
-### 1.1 凌晨两点的告警现场
+## 一、从失败的系统调用定位资源边界
 
-2025 年 11 月 18 日 20:42，支付网关压测流量从 3,000 QPS 拉到 12,000 QPS 只用了 40 秒。大盘上 P99 延迟从 78ms 飙到 4.6s，仅 5 秒后，Nginx 对 3 台 payment-api 实例的健康检查连续超时，实例逐一被摘除，支付链路在 90 秒内雪崩。
+### 区分进程与系统限制
 
-我第一时间登录节点，CPU 只有 34%，内存 61%，磁盘 IO 平稳，直觉告诉我不是算力打满。翻看容器日志看到熟悉的 `EMFILE`，但让我意外的是，宿主机 `limits.conf` 明明配了 65535，`fs.file-max` 也有 200 万，容器里依旧报句柄不足。
+文件描述符（FD）是进程用来引用打开对象的非负整数。普通文件、网络套接字、管道两端和事件轮询实例都可能占用编号。文件系统中有多少个文件，与进程此刻占用了多少个编号没有直接关系。
 
-值班同学第一反应是调大 Nginx 的 `worker_connections`，结果后端连日志都写不进去，健康检查端口也无法 `accept`。突破口是进入容器执行 `cat /proc/1/limits`，`Max open files` 一栏赫然写着 `1024 1048576`，软上限只有 1024，硬上限再大也没用。
+以日志为例，向已打开的文件执行 `write()` 通常不需要新编号，而轮转后执行 `open()` 需要。若错误发生在重新打开日志时，应先核对调用进程的全部描述符，不能直接认定日志文件过多。
 
-### 1.2 现场指标与误判原因
+| 失败位置 | 错误符号 | 需要核对的资源 | 能区分原因的证据 |
+|---|---|---|---|
+| `accept4()` 或 `open()` | `EMFILE` | 进程可分配的编号 | 报错进程软限制以下的空位 |
+| `open()` 或 `socket()` | `ENFILE` | 系统打开文件表 | 宿主机文件对象计数和内核日志 |
+| `inotify_init1()` | `EMFILE` | 描述符或用户实例配额 | 进程余量与同一计费范围内的实例数 |
+| `inotify_add_watch()` | `ENOSPC` | 监视项配额或内核资源 | 监视项数量、目录规模及内存压力 |
+| 未显式绑定的 TCP `connect()` | `EADDRNOTAVAIL` | 本地地址与临时端口 | 源地址、目的端点与可分配端口范围 |
 
-下面这段日志来自当晚 Nginx 节点和 payment-api 容器，两个组件同时出现 `accept4` 失败与日志文件打不开，这是典型的进程级 FD 耗尽特征。
-
-```text
-# nginx-ingress 节点 20:42:11 日志片段
-2025-11-18 20:42:11 [alert] 12#12: *884210 accept4() failed (24: Too many open files)
-2025-11-18 20:42:11 [error] 12#12: *884211 open() "/var/log/nginx/access.log" failed (24: Too many open files)
-2025-11-18 20:42:12 [error] 15#15: *884233 upstream timed out (110: Connection timed out) while connecting to upstream
-# payment-api 容器内进程 stderr
-{"level":"error","ts":"2025-11-18T20:42:13.204Z","msg":"accept tcp 0.0.0.0:8080: accept4: too many open files"}
-```
-
-回看监控，20:41 到 20:43 之间有 4 个明显异常：容器 FD 冲到 1024 后走平，`ss -s` 显示 TIME-WAIT 从 1.4 万涨到 3.8 万，`/proc/sys/fs/file-nr` 第一列从 18 万涨到 41 万，Nginx 的 `ListenOverflows` 开始激增，但这些信号分散在两套监控里没有串联。
-
-临时止血并不复杂：先把网关上游权重切到备用实例，再把 payment-api 的 nofile 从 1024 提到 65535 并重启容器，3 分钟后 P99 回落到 95ms，随后才进入根因复盘。
-
-另一个误判点是 `lsof -p` 在故障时跑了整整 18 秒才返回。我们一度以为是节点卡死，实际是高频遍历 `/proc` 与日志盘抖动叠加导致。事后团队立了一条规矩：高峰期禁止直接跑完整 `lsof`，改用轻量目录计数。
-
-## 二、容器内 ulimit 限制真相
-
-### 2.1 三个容易混淆的限制值
-
-很多工程师把 `ulimit -n`、`fs.file-max` 和 `fs.nr_open` 混为一谈，其实三者分属不同层级。`ulimit -n` 对应 RLIMIT_NOFILE，限制单个进程能打开的 FD 总数，包含 socket、管道、epoll 实例、普通文件与动态库句柄。
-
-`fs.nr_open` 是内核级单进程可分配 FD 的绝对上限，任何进程的 hard limit 都不能超过它。常见内核默认值是 1048576，若编排文件写了更大的 hard 值，启动阶段就会报错，或者被运行时静默截断。
-
-`fs.file-max` 则是整台宿主机所有进程加起来的全局 FD 上限。它不会出现在容器 `/proc/sys/fs/file-max` 的可写列表里，也绝不可能靠 `docker run --sysctl fs.file-max=...` 修改成功。
-
-### 2.2 权限与命名空间边界
-
-Docker 的 `--sysctl` 只允许设置具备命名空间隔离能力的参数，内核白名单主要是 `net.*` 及少量 `kernel.*`、`fs.mqueue.*`、`vm.*`。像 `fs.file-max`、`fs.nr_open`、`fs.inotify.*` 都是宿主机全局参数，在容器里改要么提示 `Read-only file system`，要么被 Docker 直接拒绝。
-
-另外要分清软限制与硬限制：普通进程只能把软限制调到硬限制以内，调高硬限制需要特权或编排平台注入。不少脚本只改了软限制，换台宿主机启动后立刻又被打回原形。
-
-还有一个隐蔽的坑是 inotify 配额按宿主机 UID 共享。容器默认以 root 运行，即便日志采集器、代码热更新、文件同步分别跑在 6 个不同容器里，它们累计消耗的 `max_user_instances` 都记在宿主机 root 头上，默认 128 很快见底。
-
-我把容器内参数生效的因果关系画成一张图，排查时先分清是进程级、命名空间级还是宿主机全局级，能少一半试错成本。
+错误符号要和系统调用一起解释。例如，`pipe()` 返回 `ENFILE` 还可能与用户的管道内存硬限制有关。只在日志中搜索英文错误短语，会丢失区分资源类型所需的信息。
 
 ```mermaid
 flowchart TD
-    A["客户端高并发短连接 12000 QPS"] --> B["Nginx 上游未复用长连接"]
-    B --> C["后端容器 FD 持续增长"]
-    C --> D{"是否达到 nofile 软限制?"}
-    D -- "否" --> E["正常处理请求"]
-    D -- "是" --> F["accept4 返回 EMFILE"]
-    F --> G["健康检查超时/被摘流"]
-    G --> H["剩余实例雪崩"]
-    H --> I["调整 ulimit 与内核参数复盘"]
+    A["记录调用、错误符号、进程和时间"] --> B{"失败位置"}
+    B -->|accept4 + EMFILE| C["统计软限制以内的空位"]
+    B -->|open + ENFILE| D["核对宿主机文件表和内核日志"]
+    B -->|inotify_init1 + EMFILE| E["并查进程余量与实例配额"]
+    B -->|连接超时| F["分解握手、排队与处理时间"]
+    C --> G{"采样时仍接近耗尽？"}
+    G -->|是| H["按对象类型追踪增长来源"]
+    G -->|否| I["核对进程身份与采样间隔"]
 ```
 
-## 三、宿主机与容器限额链路
+### 解释编号与对象的差异
 
-### 3.1 五层限制如何逐级传递
+`RLIMIT_NOFILE` 的软限制比可新分配的最大编号大一。软限制为 1024 时，普通分配可使用 0 至 1023。若标准输入、标准输出和标准错误都保持打开，其余用途最多还有 1021 个编号。
 
-容器不是独立虚拟机，它的 PID 1 由 runc 创建，最终仍受宿主机内核对 `task_struct` 的约束。整条链路从内到外有五层：容器进程软硬限制、Compose 或 `--ulimit` 声明、dockerd 默认 ulimit、systemd 给 dockerd 的 `LimitNOFILE`，以及宿主机 `fs.file-max`。
+编号不必连续。假设进程占用 0、1、2 和 900 四个编号，下一次普通 `open()` 可以返回 3。用最大编号除以软限制估计使用率，会把这个稀疏的描述符表误判为接近满载。
 
-实际生效的软限制取声明值与硬限制的较小值，硬限制又受 `fs.nr_open` 约束，而所有进程分配总和不能突破 `/proc/sys/fs/file-nr` 第三列。只要链路上任意一处焊死在 1024，下面配得再大都没用。
+降低软限制也不会强制关闭原有描述符。若进程保留编号 900，再将软限制降到 128，编号 900 仍可使用，但不能计入 0 至 127 的占用数。此时应分别报告总数和限制以内的占用数。
 
-| 配置层级 | 典型配置方式 | 作用范围 | 常见默认或误区 | 实战建议 |
-|---|---|---|---|---|
-| 宿主机全局上限 | `sysctl.d` 中设置 `fs.file-max` | 整台宿主机内核 | 低配机器仅几十万 | 设为单机峰值 FD 的 2 倍左右 |
-| 进程创建硬顶 | `sysctl.d` 中设置 `fs.nr_open` | 宿主机所有进程 | 盲目调到千万级易告警 | 保持 1048576 即可 |
-| Docker Daemon 默认 | `daemon.json` 的 `default-ulimits` | 未显式声明的容器 | 手工启动 dockerd 常继承 1024 | 统一设为 65535 与 1048576 |
-| 单容器编排声明 | Compose 的 `ulimits.nofile` | 指定业务容器 | 只写 soft 不写 hard 会截断 | 软硬同时显式声明 |
-| 容器 PID 1 实测值 | `/proc/1/limits` | 容器内全部子进程 | Dockerfile 里 `ulimit` 不持久 | 启动后进容器实测核验 |
+在内核层面，`dup()` 得到的新编号与原编号引用同一份打开文件描述，共享文件偏移量。通过 `fork()` 继承的描述符也可以引用同一对象。反过来，连续两次打开同一路径通常会创建两份独立的打开文件描述。
 
-### 3.2 宿主机侧查看与核验
+这一区别解释了为什么不能把所有进程的描述符数相加后直接与 `fs.file-max` 比较。多个工作进程继承同一个监听套接字时，每个进程都占用编号，系统却不必为每个编号重新创建监听对象。
 
-在触碰任何配置前，我习惯先采集宿主机和容器的现状快照。这套命令整理成了排查卡，现场直接执行，能快速确认是 Dockerd 默认值偏低，还是某个业务进程真的在泄漏句柄。
+## 二、在隔离进程中验证软限制行为
+
+### 构造可控的分配失败
+
+以下实验适用于带有 Python 3 的 Linux 环境。使用独立解释器进程，要求原软限制至少为 32，且低位编号有空闲。实验只调整该进程的软限制，反复打开空设备，不创建普通文件，也不修改系统参数。
+
+```python
+import errno, os, resource
+
+key = resource.RLIMIT_NOFILE
+soft, hard = resource.getrlimit(key)
+if soft != resource.RLIM_INFINITY and soft < 32:
+    raise SystemExit('soft limit below 32')
+held = []
+resource.setrlimit(key, (32, hard))
+try:
+    while True:
+        try:
+            held.append(os.open('/dev/null', os.O_RDONLY))
+        except OSError as exc:
+            if exc.errno != errno.EMFILE or not held:
+                raise
+            print('EMFILE, newly opened:', len(held))
+            break
+    slot = held.pop()
+    os.close(slot)
+    held.append(os.open('/dev/null', os.O_RDONLY))
+    print('released:', slot, 'reused:', held[-1])
+finally:
+    for fd in held:
+        os.close(fd)
+    resource.setrlimit(key, (soft, hard))
+```
+
+若启动时仅占用标准流的三个编号，第一次失败前可成功打开 `32 - 3 = 29` 次。若启动器额外传入两个低位描述符，预期次数变为 27。实验输出统计的是新增数量，不包括继承的描述符。
+
+第二次输出用于验证恢复条件。在没有并发分配的前提下，释放一个编号后再次打开空设备，返回值应等于刚释放的编号。这个过程没有改变硬限制，也没有改变宿主机的文件表上限。
+
+将实验中的目标软限制改成 64，并确保原限制允许该值。在两次实验初始占用相同且都位于 32 以下时，第二次可多打开 32 个描述符。若每轮只统计不同路径，两次结果却都只有一个空设备路径。
+
+### 判断操作需要几个空位
+
+一个空位能够满足一次普通文件打开，却不足以创建一对管道端点。`pipe()` 和 `socketpair()` 都要返回两个编号。排查这类调用时，即使采样显示还有一个空位，也不能排除进程限额导致的失败。
+
+服务处理一个请求也可能分多步消耗描述符。代理先接收客户端连接，再创建上游套接字，最后打开临时文件。若开始时只剩两个空位，前两步可能成功，第三步才暴露资源不足。
+
+因此，错误集中在临时文件打开阶段，不一定表示临时文件数量增长。按操作顺序还原每一步持有的对象，再对照失败前后的分类计数，才能区分资源的主要占用者和最先报告错误的组件。
+
+## 三、核对容器进程实际继承的限制
+
+### 确定配置的作用范围
+
+Docker 容器中的进程受运行所在的 Linux 内核管理。进程通过 `fork()` 继承资源限制，执行 `execve()` 后限制仍然保留。入口脚本、进程管理器和应用运行时都可能在启动期间重新设置这些值。
+
+| 配置或观测项 | 作用对象 | 可以回答的问题 |
+|---|---|---|
+| `ulimits.nofile` | 指定服务创建的容器 | 创建时声明了什么软硬限制 |
+| `default-ulimits` | 未显式覆盖该项的新容器 | 守护进程提供了什么默认值 |
+| `LimitNOFILE` | 对应的 systemd 服务进程 | 服务管理器赋予该服务什么限制 |
+| `/proc/<pid>/limits` | 指定的运行中进程 | 此刻哪些限制实际生效 |
+| `fs.nr_open` | Linux 内核 | 设置进程文件描述符硬限制时允许的上界 |
+| `fs.file-max` | 整个 Linux 系统 | 系统级文件对象分配受到什么约束 |
+
+普通进程可以把软限制提高到现有硬限制，也可以主动降低硬限制。降低硬限制后，再提高通常需要初始用户命名空间中的 `CAP_SYS_RESOURCE`。即使具备相应权限，设置超过 `fs.nr_open` 的硬限制也会失败。
+
+软限制高于硬限制属于无效配置，不能依赖运行时自动取较小值。若容器在启动阶段设置限制失败，应检查创建错误、运行时权限和宿主机上界，而不是等待应用输出连接日志。
+
+登录会话通过 PAM 加载的 `limits.conf` 不会追溯修改已启动的守护进程。交互式终端的 `ulimit -n` 只能说明当前 shell 的限制，另开一个容器内终端也不能替代对原工作进程的检查。
+
+### 定位报错的工作进程
+
+以下命令假设 Docker 守护进程运行在当前 Linux 主机上，容器名为 `edge`。先从进程列表识别处理连接的工作进程，再将示例编号 24571 替换为对应的宿主机进程号。
 
 ```bash
-# 1. 宿主机全局句柄使用量：已分配 / 空闲槽位 / 最大值
+docker inspect -f '{{.State.Pid}} {{json .HostConfig.Ulimits}}' edge
+docker top edge -eo pid,ppid,args
+pid=24571
+ps -p "$pid" -o pid,ppid,lstart,args
+grep '^NSpid:' "/proc/$pid/status"
+grep '^Max open files' "/proc/$pid/limits"
 cat /proc/sys/fs/file-nr
-sysctl fs.file-max fs.nr_open vm.max_map_count
-
-# 2. 查看 dockerd 继承的句柄上限
-systemctl show docker.service -p LimitNOFILE
-
-# 3. 进入目标容器核对 1 号进程与实际业务进程
-docker exec payment-api sh -c 'cat /proc/1/limits | grep -E "Max open files|Max processes"'
-docker exec payment-api sh -c 'cat /proc/$(pgrep -o payment-api)/limits'
+sysctl fs.nr_open fs.file-max
 ```
 
-核验时一定要看目标业务进程的 `/proc/<pid>/limits`，而不仅是容器 1 号进程。我们曾遇到镜像用 shell 脚本拉起 Java，PID 1 是 `/bin/sh`，排查时查到的 open files 与业务实际值不一致，必须按真实业务 PID 核对。
+`State.Pid` 指向容器初始进程在宿主机上的编号。使用初始化程序时，该进程可能仅负责信号转发和回收子进程。Nginx 主进程与工作进程也承担不同职责，应按日志中的进程号对应到实际调用者。
 
-排查时我还会顺手对比 `docker inspect` 里的 `HostConfig.Ulimits` 与容器内 `/proc/1/limits`，两者不一致通常意味着编排文件未生效、服务复用了旧容器，或者入口脚本覆盖了环境。
+内核提供 `NSpid` 时，从宿主机挂载的 `/proc` 读取该字段，可以看到进程在嵌套进程号命名空间中的编号。若日志记录的是容器内编号，应结合容器身份核对，不能在宿主机直接套用相同数字。
 
-另外，`fs.file-nr` 第一列是已分配，第二列是理论上空闲的已分配槽位，真正的打开数是第一列减第二列。老文档常让人直接看第一列，在低负载时偏差不大，高并发下用差值计算使用率才准确。
+容器重建或工作进程重载后，旧编号可能被其他任务复用。连续采样需要关联容器标识、进程启动时间和进程号。若身份发生变化，增长率应从新序列开始计算，不能把旧进程退出解释为资源回收改善。
 
-## 四、sysctl 核心参数取舍表
+### 声明并核验容器限额
 
-### 4.1 句柄类内核参数调优
-
-先明确原则：宿主机全局参数做保底，容器进程参数按业务 QPS 和连接模型计算，绝不搞全集群一刀切。以单机 4 核 16G、部署 18 个容器为例，单容器峰值 FD 实测约 1.9 万，总和约 34 万，所以我把 `fs.file-max` 设为 2,097,152，留足余量。
-
-`fs.nr_open` 我维持默认的 1048576，没有往 4194304 盲调。原因有三点：过大的单进程 hard limit 在内存吃紧时增加句柄表管理开销；部分老版本运行时重启阶段对超大值有兼容告警；单容器设 1048576 已远超业务需求，没必要继续加码。
-
-inotify 是我后来专门补进基线的参数组。现在大量 Python、Node.js 服务依赖文件监控，加上每台宿主机跑 12 个日志 sidecar，把 `max_user_watches` 设为 524288、`max_user_instances` 设为 1024 后，`inotify_init1` 报错彻底消失。
-
-| 参数名 | 常见默认值 | 推荐生产值 | 生效范围 | 主要取舍与风险 |
-|---|---|---|---|---|
-| `fs.file-max` | 9223372036854775807 或 65536 | 2097152 | 宿主机全局 | 只防内核级耗尽，不限单进程 |
-| `fs.nr_open` | 1048576 | 1048576 | 宿主机全局 | 必须大于进程 hard limit |
-| `fs.inotify.max_user_instances` | 128 | 1024 | 按宿主机 UID 计 | 容器共享 root UID 易打满 |
-| `net.core.somaxconn` | 4096（旧内核 128） | 32768 | 网络命名空间 | 需应用 listen backlog 同步调大 |
-| `net.ipv4.tcp_max_syn_backlog` | 1024 或 4096 | 16384 | 网络命名空间 | 需配合全连接队列一起评估 |
-| `net.ipv4.ip_local_port_range` | 32768 60999 | 10240 65000 | 网络命名空间 | 扩大端口池，避开低端口保留区 |
-| `net.ipv4.tcp_tw_reuse` | 0 | 1 | 网络命名空间 | 仅对客户端主动连接有效 |
-
-### 4.2 网络队列与端口取舍
-
-句柄打满之后，下一道常见瓶颈是内核网络队列。`net.core.somaxconn` 控制全连接队列长度，`net.ipv4.tcp_max_syn_backlog` 控制半连接队列，两者都必须不小于应用层 listen backlog。Go 服务、Nginx `backlog` 与 Tomcat `accept-count` 要同步放大，只改 sysctl 不改应用等于白改。
-
-短连接场景最容易被忽视的是临时端口范围。默认 `32768 60999` 只有约 2.8 万个端口，后端频繁建连时 TIME-WAIT 很快吃满，出现 `Cannot assign requested address`。我把它扩到 `10240 65000`，同时开 `tcp_tw_reuse=1`，并把上游改为 HTTP Keep-Alive，治本还在长连接复用。
-
-我特别提醒不要照抄十年前博客里的 `net.ipv4.tcp_tw_recycle=1`。该参数在 Linux 4.12 之后已被移除，在 NAT 网络下开启还会导致大量丢包，生产环境请直接放弃这个选项。
-
-```ini
-# /etc/sysctl.d/99-docker-fd.conf
-# 全局句柄天花板：不小于单机所有容器 nofile 之和的 1.5 倍
-fs.file-max = 2097152
-fs.nr_open = 1048576
-
-# 文件监控句柄：容器共享宿主机 UID 配额，按容器数放大
-fs.inotify.max_user_watches = 524288
-fs.inotify.max_user_instances = 1024
-
-# 连接队列与短连接端口回收
-net.core.somaxconn = 32768
-net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_max_syn_backlog = 16384
-net.ipv4.ip_local_port_range = 10240 65000
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_max_tw_buckets = 262144
-```
-
-## 五、Compose 与启动参数落地
-
-### 5.1 镜像层不要写死 ulimit
-
-很多教程推荐在 Dockerfile 里写 `RUN ulimit -n 65535`，这在工程上完全无效。Dockerfile 每条 `RUN` 都在独立中间层容器执行，shell 里的 ulimit 只影响当前子 shell，既不会写进镜像文件，也不会传给 `ENTRYPOINT`。
-
-正确做法是镜像只负责基础运行时、非 root 用户与信号转发，把进程限额交给编排层注入。这样同一份镜像在开发、预发、生产能按机器规格灵活配置，不必为了改个句柄数重新打镜像。
-
-```dockerfile
-FROM openjdk:17-jdk-slim AS runtime
-# 只准备基础环境，不在 RUN 层执行 ulimit（层隔离会失效）
-RUN groupadd -r app && useradd -r -g app -u 10001 app \
-    && mkdir -p /var/log/payment /tmp/app \
-    && chown -R app:app /var/log/payment /tmp/app
-
-USER 10001
-EXPOSE 8080
-# 用 exec 形式确保业务进程成为 PID 1，正确收信号并继承限额
-ENTRYPOINT ["/usr/local/bin/tini", "--", "/app/start-payment.sh"]
-```
-
-我还要求业务进程必须前台运行，禁止 `nohup java -jar &` 这类写法。后台启动会让 PID 1 变成 shell，容器停止时无法优雅关闭连接，句柄来不及释放就被强杀，反而加剧连接抖动。
-
-### 5.2 编排文件的参数写法
-
-Docker Compose 通过 `ulimits.nofile` 同时声明 soft 与 hard 是最清晰的方式。下面是线上 payment-api 的脱敏片段，关键点是软硬限制一并写全，并且只放行可隔离的网络命名空间 sysctl。
+以下 Compose 示例使用单独的网络命名空间，假设工作进程计划使用 8192 的软限制，硬限制也设为 8192。网络队列配置仅用于演示参数位置，前提是运行环境支持该命名空间参数。
 
 ```yaml
 services:
-  payment-api:
-    image: registry.internal/payment-api:2.14.3
+  edge:
+    image: nginx:1.28-alpine
+    container_name: edge
     ulimits:
       nofile:
-        soft: 65535
-        hard: 1048576
-      nproc: 65535
+        soft: 8192
+        hard: 8192
     sysctls:
-      net.core.somaxconn: 32768
-      net.ipv4.tcp_max_syn_backlog: 16384
-      net.ipv4.tcp_tw_reuse: 1
-      net.ipv4.ip_local_port_range: "10240 65000"
-    deploy:
-      resources:
-        limits:
-          memory: 2g
+      net.core.somaxconn: 1024
 ```
 
-如果用 `docker run` 手动启动，需要显式传入 `--ulimit nofile=65535:1048576`。在 Kubernetes 集群里，安全网络参数要通过 kubelet 的 `--allowed-unsafe-sysctls` 或 Pod Security 白名单放行，否则创建 Pod 时直接失败。
+等价的进程限制可用 `docker run --ulimit nofile=8192:8192` 声明。Dockerfile 中的 `RUN ulimit -n 8192` 只影响该构建步骤及其子进程，镜像文件系统不会保存构建进程的资源限制。
 
-上线前我还会检查 `docker info` 中的默认 ulimits，并用 `cat /proc/$(pidof dockerd)/limits` 核对守护进程自身继承值，防止某次 systemd 升级把 `LimitNOFILE` 重置成 65536。
+修改 Compose 声明后，`docker compose config` 可检查变量替换与合并结果。新配置需要通过重新创建容器应用，单纯重启旧容器不会重新读取修改后的创建参数。核验时还要比较新工作进程的软硬限制。
 
-`daemon.json` 的 `default-ulimits` 应作为兜底而非唯一依赖。核心业务全部在编排文件显式写明，只有测试实例和临时任务依赖守护进程默认值，这样即使有人手工改过节点 Docker 配置，线上限额也保持一致。
+使用宿主机网络模式时，容器共享宿主机网络命名空间，Docker 不允许以容器私有参数的方式设置这类网络选项。`fs.file-max` 和 `fs.nr_open` 也不能通过服务的 `sysctls` 获得独立副本。
 
-## 六、故障指标采集与诊断脚本
+## 四、按连接生命周期估算描述符需求
 
-### 6.1 Python 句柄巡检脚本
+### 从请求速率推算并发
 
-线上不能等报错才看 FD。我写了一个轻量巡检脚本，每 30 秒由 sidecar 或宿主机 cron 执行一次，只读 `/proc/<pid>/limits` 和 `/proc/<pid>/fd` 目录项数量，不解析符号链接，单次耗时不到 3 毫秒。
+每秒请求数描述流量，描述符数量描述某一时刻持有的资源。两者之间需要一个时间尺度。对于稳定流量，平均在途请求数可按到达速率乘以平均停留时间估算，前提是统计范围和时间单位一致。
 
-```python
-#!/usr/bin/env python3
-import os, re, time, pathlib
+假设单个工作进程每秒向上游发送 2000 次请求，每次从取得连接到归还连接平均用时 80 毫秒。若一条连接同一时刻只处理一个请求，平均忙碌的上游连接数约为 `2000 × 0.08 = 160`。
 
-def count_fds(pid: int) -> int:
-    return sum(1 for _ in os.scandir(f"/proc/{pid}/fd"))
+若平均占用时间增至 400 毫秒，且到达速率保持不变、连接池容量充足，则平均需求变为 800。即使入口流量没有增加，单个进程也需要额外容纳约 640 条忙碌连接。
 
-def max_fds(pid: int) -> tuple[int, int]:
-    txt = pathlib.Path(f"/proc/{pid}/limits").read_text()
-    m = re.search(r"Max open files\s+(\S+)\s+(\S+)", txt)
-    return tuple(int(x) if x.isdigit() else -1 for x in m.groups())
+若连接池最多提供 300 条连接，实际忙碌数不会按上述计算增长到 800。多余需求可能转为等待、超时或拒绝。计算连接占用时间时，应剔除获得连接之前的排队时间，否则会把等待者误算成套接字。
 
-if __name__ == "__main__":
-    pid = int(os.environ.get("TARGET_PID", "1"))
-    used = count_fds(pid)
-    soft, hard = max_fds(pid)
-    ratio = used / soft if soft > 0 else 0
-    print(f"pid={pid} fd_used={used} soft={soft} hard={hard} usage={ratio:.1%}")
-```
+### 编制单进程峰值预算
 
-需要说明的是，`os.scandir` 返回目录项时无需 `stat` 目标文件即可计数，比 `lsof` 快两个数量级。在 2 万 FD 规模下，`lsof` 往往要 300ms 以上，并在高并发时引发锁争用，而 `scandir` 通常只有几毫秒。
+以下是假设的并发快照，所有项目都属于同一个工作进程、同一时刻，分类互不重叠。上游忙碌连接数取给定的并发测试目标，不是把平均值直接当作峰值。
 
-权限也要注意：普通容器用户只能读自身 PID 命名空间。我们的巡检统一在宿主机以只读方式采集，或由容器内业务自采并暴露指标，避免为监控给容器开放过宽的宿主权限。
+| 对象类别 | 假设数量 | 计数依据 |
+|---|---:|---|
+| 已接收的客户端连接 | 3200 | 包含等待下次请求的空闲连接 |
+| 正在处理请求的上游连接 | 900 | 每条独立套接字计一次 |
+| 上游空闲连接 | 128 | 单个上游组的空闲缓存已满 |
+| 监听与进程通信描述符 | 16 | 包含监听套接字和控制通道 |
+| 日志、事件通知和其他常驻对象 | 56 | 不含前面各类对象 |
+| 短时打开的临时文件 | 100 | 假设同时有一百个文件处于打开状态 |
 
-### 6.2 告警规则与指标阈值
+总需求为 `3200 + 900 + 128 + 16 + 56 + 100 = 4400`。软限制为 4096 时，目标快照无法在该限制下从空表正常建立；软限制为 8192 时，假设所有编号均在限制以内，还剩 3792 个空位。
 
-阈值不能拍脑袋写 90%。结合过去三个月的峰值曲线，我们设了两级告警：`fd_used / nofile_soft >= 70%` 触发 Warning，持续 5 分钟 >= 85% 触发 Critical，同时辅以宿主机 `file-nr` 使用率超 65% 和 TIME-WAIT 超 6 万条。
+若额外接收 600 条客户端连接，且每条都需要新建一条上游连接，其他分类不变，则需求增加 1200，达到 5600。若其中 128 条上游连接直接从空闲缓存取得，空闲项同步减少，需求变为 5472。
 
-```json
-{
-  "host": "prod-node-17",
-  "timestamp": "2025-11-18T20:42:11+08:00",
-  "container": "payment-api",
-  "pid": 24891,
-  "fd_used": 18640,
-  "nofile_soft": 65535,
-  "nofile_hard": 1048576,
-  "host_file_nr": {
-    "allocated": 412880,
-    "max": 2097152
-  },
-  "tcp_tw_count": 38120,
-  "ephemeral_port_range": [10240, 65000],
-  "alert": "FD_USAGE_ABOVE_70_PERCENT"
-}
-```
+客户端采用 HTTP/2 时，多个请求流可以共享一个客户端套接字。若代理转发时使用 HTTP/1.1，同一条客户端连接仍可能对应多条并发上游连接。此时按客户端数量简单乘二，会低估上游需求。
 
-为什么是 70% 与 85% 两档？短连接突发时 FD 斜率极陡，从 70% 冲到 100% 可能只有 12 秒，留出提前量才有机会自动扩容或切流。预警事件里附带容器实际生效的 `nofile_soft`，能避免配置改过却没生效的盲区。
+### 校验代理的连接槽位
 
-配合 cAdvisor 或 node_exporter 时，要重点看 `node_filefd_allocated` 和 `node_filefd_maximum`，并确认采集周期不超过 15 秒。我们曾因 Prometheus 抓取间隔设为 60 秒，错过一次 20 秒的瞬时打满，最终靠 Nginx 错误日志才发现。
+Nginx 的 `worker_connections` 限制每个工作进程可以同时处理的连接数量，包含上游连接。普通日志文件也消耗描述符，却不按客户端连接计数，因此连接槽位和可用编号需要分别校验。
 
-### 6.3 Nginx 句柄配套配置
-
-边缘 Nginx 往往最先撞线，因为每个下游连接和日志文件都占 FD。我的模板坚持显式写 `worker_rlimit_nofile`，并且令 `worker_connections` 不超过它的一半，给静态文件、上游连接与日志预留余量。
+以下是独立的 Nginx 配置示例，假设后端与代理共享网络命名空间并监听回环地址的 8080 端口。该配置与前面的 Compose 限额相匹配，但不会由 Compose 片段自动加载。
 
 ```nginx
-worker_processes auto;
-worker_rlimit_nofile 65535;
+worker_processes 1;
+worker_rlimit_nofile 8192;
+
 events {
-    use epoll;
-    worker_connections 32768;
-    multi_accept on;
+    worker_connections 6144;
 }
+
 http {
-    upstream payment_backend {
-        server 10.20.3.11:8080 max_fails=3 fail_timeout=10s;
-        server 10.20.3.12:8080 max_fails=3 fail_timeout=10s;
-        keepalive 256;
-        keepalive_requests 10000;
-        keepalive_timeout 65s;
+    upstream backend {
+        server 127.0.0.1:8080;
+        keepalive 128;
     }
     server {
-        listen 80 reuseport backlog=16384;
-        location /api/ {
+        listen 8081 backlog=1024;
+        location / {
             proxy_http_version 1.1;
             proxy_set_header Connection "";
-            proxy_pass http://payment_backend;
+            proxy_pass http://backend;
         }
     }
 }
 ```
 
-这套配置里有两个容易漏配的点：`proxy_http_version 1.1` 必须搭配 `Connection ""` 才能启用 upstream keepalive，缺一个都会退回短连接；`listen ... backlog=16384` 要与内核 `somaxconn` 对齐，防止握手在队列被丢。
+预算中的三类业务连接共 `3200 + 900 + 128 = 4228` 条。与 6144 相比还差 1916 个槽位，这部分空间还要容纳监听和其他内部连接。若连接上限只有 4096，即使描述符充足也无法达到目标。
 
-日志按天切割时，一定要配 `logrotate` 的 `copytruncate` 或发送 `USR1` 信号重开文件。若只做 rename，Nginx 仍抓着旧 inode 写，新文件句柄不断累积且不释放，看起来像内存泄漏，实际是轮转姿势错误。
+`keepalive 128` 表示每个工作进程为该上游组保留的空闲连接上限，不限制活动连接总量。示例显式使用 HTTP/1.1 并清除发往上游的默认关闭指令，实际复用还取决于后端是否允许持久连接以及响应是否完整读取。
 
-## 七、六个高频坑与实战复盘
+增加工作进程后，空闲缓存按进程分别维护。四个进程各缓存 128 条时，单个上游组最多可缓存 512 条空闲连接。后端需要按全部代理实例评估连接总量，前端则要按负载最重的工作进程检查余量。
 
-### 7.1 六个高频踩坑对照表
+提高软限制前还要确认事件处理接口。常见 glibc 环境的 `fd_set` 可表示的编号通常小于 1024。将更大的编号传给 `FD_SET` 会产生未定义行为，即使当前只打开了少数文件也有风险。
 
-这次事故收尾后，我把团队过去一年在 40 多套 Docker 环境踩过的句柄坑梳理成六条。每一条都至少在生产或压测环境亲眼见过一次，不是纸上谈兵。
+## 五、区分内核文件表与网络队列压力
 
-| 序号 | 高频坑 | 典型表现 | 根因说明 | 修复动作 |
-|---|---|---|---|---|
-| 1 | Dockerfile 写 `ulimit -n` | 构建成功但运行仍 1024 | 每层独立 shell，不持久化 | 改到 Compose 或 entrypoint |
-| 2 | 只调 soft 不调 hard | `ulimit -n 65535` 报错 | hard 低于目标值 | 软硬同设且 hard≤fs.nr_open |
-| 3 | 容器内改 `fs.file-max` | 报 Read-only file system | `fs.*` 非命名空间参数不可写 | 在宿主机 sysctl.d 统一配置 |
-| 4 | 盲设 nofile=1048576 | 老 C 服务 select 崩溃 | FD_SETSIZE 固定为 1024 | 先确认 poll/epoll 再放大 |
-| 5 | 忽视 inotify 配额 | 日志 agent 间歇崩溃 | 按宿主机 UID 共享计数 | 放大 max_user_instances |
-| 6 | 高频跑 lsof 监控 | 监控后延迟翻倍 | 遍历大量 `/proc` 开销大 | 改读 `/proc/<pid>/fd` 计数 |
+### 解读全局文件表计数
 
-其中最值得展开的是第 4 条：早期一个 C 语言计费组件内部用 `select()` 处理连接，把 `nofile` 从 1024 直接改成 65535 后，程序在 1024 个 FD 之后越界崩溃。正确做法是先查代码是否依赖 `select` 与 `FD_SETSIZE`，再决定迁移到 `epoll` 还是按需设置单项上限。
+`/proc/sys/fs/file-nr` 三列依次表示已分配的文件句柄、已分配但未使用的句柄和系统上限。现代 Linux 通常将第二列报告为零。第一列反映系统层面的分配量，不是某个容器独占的资源。
 
-### 7.2 故障现象快速定位表
+假设读数为 `240000 0 1000000`，按这组假设值计算，当前占比为 24%。某个工作进程仍可能用尽自己的 8192 个编号。反过来，多个进程各自余量充足，也不能排除系统文件表分配失败。
 
-线上真正出事时，留给排障的时间通常只有几分钟。我按第一现场能看到的报错整理了一张定位表，把现象、关键指标、根因和第一条命令对应起来，值班同学按图索骥即可。
+若出现 `ENFILE`，应在同一时间窗口查找内核关于文件表上限的记录，并观察全机分配量随负载的变化。事后读数偏低可能源于进程退出或连接被关闭，不能仅凭恢复后的快照否定短时耗尽。
 
-| 报错或现象 | 关键观察指标 | 常见根因 | 优先排查命令 |
-|---|---|---|---|
-| `accept4() failed (24)` | 容器 `/proc/1/limits` | nofile 软限制过低 | `docker exec ... cat /proc/1/limits` |
-| `open() ... failed (24)` | 日志目录 FD 数 | 日志未轮转或句柄泄漏 | `ls /proc/<pid>/fd \| wc -l` |
-| `inotify_init1: Too many` | `max_user_instances` | 多容器共享 UID 耗尽配额 | `sysctl fs.inotify.max_user_instances` |
-| 建连卡顿且端口不足 | `ss -s` 的 TIME-WAIT | 临时端口耗尽 | `ss -tan state time-wait \| wc -l` |
-| 上游超时且 CPU 很低 | `somaxconn` 与 SYN 队列 | 全连接队列溢出 | `nstat -az TcpExtListenOverflows` |
+当系统上限非常大时，占比可能长期接近零。套接字缓冲区、应用连接状态及内核对象仍会消耗内存。提高文件表上限之前，需要确认限制确实参与了失败，并评估额外并发是否会使内存先耗尽。
 
-这张表的顺序也很重要：先看容器限额，再看宿主机全局，最后看连接状态。很多新人一上来查 `ss -s`，看到 TIME-WAIT 高就以为是内核问题，却忽略容器 `nofile` 只有 1024 这个更底层的事实。
+### 对照监听队列与握手状态
 
-## 八、上线前检查清单与收尾
+TCP 监听端存在两类不同的等待状态。握手尚未完成的请求需要内核保留相应状态；已完成握手但尚未被应用接收的连接则进入等待接收的队列。后者尚未通过 `accept()` 取得工作进程中的新编号。
 
-### 8.1 上线前检查清单
+以下命令在 Linux 宿主机执行，需要访问目标网络命名空间的权限，以及宿主机上的 `nsenter` 和 `iproute2` 工具。端口 8081 对应前面的代理配置，实际检查时应匹配服务的容器内监听端口。
 
-为了避免再次出现“宿主机配好了、容器没生效”的尴尬，我把所有检查项固化到发布流水线的预检阶段，不通过就不允许滚动更新：
+```bash
+pid=$(docker inspect -f '{{.State.Pid}}' edge)
+nsenter -t "$pid" -n ss -lnt 'sport = :8081'
+nsenter -t "$pid" -n ss -Hnt state syn-recv 'sport = :8081'
+nsenter -t "$pid" -n nstat -az TcpExtListenOverflows TcpExtListenDrops
+nsenter -t "$pid" -n sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog
+nsenter -t "$pid" -n sysctl net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports
+```
 
-- 宿主机 `/etc/sysctl.d/99-docker-fd.conf` 已落盘并执行 `sysctl --system`，重启后值保持不变；
-- `fs.file-max >= 2,097,152`，`fs.nr_open >= 1,048,576`，`inotify.max_user_instances >= 1024`；
-- 容器 `ulimits.nofile.soft` 与 `hard` 均显式声明，软限不低于峰值 FD 的 1.5 倍；
-- 发布后在目标容器执行 `cat /proc/1/limits`，确认 `Max open files` 不是 1024 且符合预期；
-- 网关与业务应用已开启长连接复用，临时端口范围扩至 `10240 65000`，禁用 `tcp_tw_recycle`；
-- 巡检脚本覆盖 FD 使用率 70% 与 85% 双阈值，采集周期不超过 15 秒，日志轮转只用 `copytruncate` 或 `USR1`；
-- 压测流量至少拉到线上峰值的 1.5 倍，观察 `file-nr`、`ListenOverflows` 与 `fd_used` 曲线稳定无毛刺。
+对于监听中的 TCP 套接字，`ss -lnt` 的 `Recv-Q` 表示当前等待接收的连接数量，`Send-Q` 表示监听积压上限。对于已建立的连接，这两列的含义不同，不能沿用监听队列的解释。
 
-### 8.2 调优收尾与长期维护
+应用传给 `listen()` 的 backlog 受 `net.core.somaxconn` 限制。假设应用请求 1024，而当前网络命名空间只允许 256，则内核会截取该请求。调整上限后还需确认应用重新调用监听接口后的结果。
 
-完成改造后，我们重新做了 18,000 QPS 压测：单容器峰值 FD 18,640，占软限 65,535 的 28.4%；宿主机全局 FD 峰值 41.2 万，占 `fs.file-max` 的 19.6%；P99 延迟稳定在 92ms，持续压测 2 小时没有再出现 `EMFILE`。
+`net.ipv4.tcp_max_syn_backlog` 针对未完成握手的请求，与已完成握手的队列没有固定比例。启用同步 Cookie 等机制时，内核保留的请求状态也会变化，不能把半连接数直接当成所有握手尝试的总数。
 
-内核参数调优不是一劳永逸，后面每次扩容节点、新增服务、升级运行时版本，我都会重跑一轮基线对比。所有参数基线统一纳入 Git 版本管理，任何调优都必须经过评审并留存压测记录。尤其改成非 root 多 UID 后，inotify 配额会从 root 单桶拆成多桶，看起来余量变多，但某个 UID 下的业务仍可能单独打满。
+假设每秒有 1500 条连接完成握手，应用每秒只能接收 1100 条。按恒定速率估算，空队列每秒净增 400 条，增加 800 个队列位置只能多缓冲约两秒。若接收长期停滞，扩大队列只会延后溢出。
 
-最后给一句实在的建议：`ulimit` 是防线，`sysctl` 是地基，真正决定高并发上限的仍是应用侧连接复用、优雅关闭与可观测性。把参数配对只是让系统不掉链子，把代码和监控做好才能让系统跑得稳。
+`ListenOverflows` 与 `ListenDrops` 是网络命名空间内的累计计数。两次采样取差值后，还要结合具体监听端口的队列变化判断来源。共享网络命名空间的其他服务也可能使这两个计数器增长。
+
+### 核对主动连接的端口预算
+
+`TIME_WAIT` 是连接关闭后的协议状态，通常不再占用原应用的文件描述符。大量此类状态说明近期发生过较多连接关闭，但无法单独证明进程描述符耗尽，也不能证明本地端口已全部不可用。
+
+假设临时端口范围是 32768 至 60999，两端都包含，共有 `60999 - 32768 + 1 = 28232` 个候选端口。若其中有 100 个端口被列为自动分配保留端口，扣除后还剩 28132 个候选值。
+
+候选端口数不是整台主机的连接上限。TCP 连接由源地址、源端口、目的地址和目的端口区分。不同目的端点可能共用相同的本地端口，显式绑定源端口又可能改变内核选择范围。
+
+若失败集中在同一上游，应按源地址和目的端点统计连接，检查连接池是否反复新建套接字。存在地址转换时，还要单独核对转换设备的端口分配情况，不能用容器内的端口范围推断外部可用容量。
+
+`tcp_fin_timeout` 主要约束孤立连接在 `FIN_WAIT_2` 状态中的保留时间，不负责缩短 `TIME_WAIT`。调整连接复用策略后，可对比每千次请求的新建连接数，判断端口需求是否真正下降。
+
+## 六、通过连续采样识别资源滞留
+
+### 分开记录占用与余量
+
+以下 Python 片段接收一个目标进程号作为命令行参数，从外部统计描述符。目录扫描只读取编号，不逐项解析符号链接。脚本保留读取错误，避免把权限不足或目标进程退出记录成零占用。
+
+```python
+import os, sys
+from pathlib import Path
+
+pid = int(sys.argv[1])
+root = Path('/proc') / str(pid)
+lines = (root / 'limits').read_text().splitlines()
+row = next(line for line in lines if line.startswith('Max open files'))
+soft, hard = row.split()[3:5]
+limit = int(soft) if soft.isdecimal() else None
+total = occupied = 0
+with os.scandir(root / 'fd') as entries:
+    for item in entries:
+        total += 1
+        if limit is not None and int(item.name) < limit:
+            occupied += 1
+free = None if limit is None else limit - occupied
+print(dict(pid=pid, total=total, soft=soft, hard=hard, free=free))
+```
+
+读取限制与遍历目录不是原子操作。扫描期间发生打开、关闭或限制调整，结果可能偏离任一瞬间的准确值。若应用有短时突发，应同时记录分配失败次数，避免两次正常采样之间的错误被遗漏。
+
+若能读取 `limits` 却不能遍历 `fd`，应检查进程身份、挂载选项和访问策略。采集失败应作为独立状态报告。对外部进程不可见的环境，可通过应用自身的运行指标补充观测。
+
+### 按对象类型缩小范围
+
+发现持续增长后，再解析符号链接进行分类。以下 Bash 示例沿用已核实的宿主机进程号，仅汇总类别，不输出完整路径。目录项在扫描期间消失或无法读取时，单独计入未知类别。
+
+```bash
+pid=24571
+for entry in /proc/"$pid"/fd/[0-9]*; do
+    target=$(readlink -- "$entry") || { echo unknown; continue; }
+    case "$target" in
+        socket:*) echo socket ;;
+        pipe:*) echo pipe ;;
+        anon_inode:*) echo "$target" ;;
+        *' (deleted)') echo deleted ;;
+        *) echo other ;;
+    esac
+done | sort | uniq -c | sort -nr
+```
+
+该示例为每个目录项调用一次 `readlink`，适合低频定位，不宜作为高频采集器。`socket:[编号]` 还可能指向 Unix 域套接字，不能把全部套接字直接算作对外 TCP 连接。
+
+| 持续增加的对象 | 后续检查 | 可验证的解释 |
+|---|---|---|
+| TCP 套接字 | 对照连接池忙闲数和 `CLOSE_WAIT` | 对端关闭后本地是否及时结束读写并释放连接 |
+| 管道 | 对照子进程数量和父子进程持有的端点 | 子进程退出后父进程是否仍保留无用端点 |
+| 已删除文件 | 对照设备号、索引节点号和文件大小 | 轮转后旧文件是否仍被引用 |
+| 事件轮询实例 | 核对事件循环的创建与销毁次数 | 重连时是否重复创建事件循环 |
+| 文件监视实例 | 对照实例数与每个实例中的监视项 | 重载配置时是否重复注册监视器 |
+
+对端发送关闭通知后，本地套接字进入 `CLOSE_WAIT` 并不一定异常。应用可能仍在发送剩余响应。若超过协议允许的处理时间仍不释放，才需要检查读取结束、异常返回和请求取消路径上的关闭逻辑。
+
+日志文件被重命名后，已有描述符仍指向原索引节点。仅重命名不会自动增加描述符数量。若旧路径随后被删除，文件所占磁盘空间可能直到最后一个引用释放后才被回收。
+
+对于直接写普通日志文件的 Nginx，可在轮转后向主进程发送 `USR1` 请求重新打开日志。验证时要比较轮转前后的索引节点，并确认新日志继续增长。若日志写往标准输出，则应检查容器日志驱动的轮转策略。
+
+### 区分监视实例和监视项
+
+一个 inotify 实例通常通过一个描述符读取事件，同一实例可以注册许多监视项。监视项编号只在该实例内有意义，并不分别占用进程描述符。目录数量增加时，监视项可能先达到配额。
+
+以下命令统计目标进程中每个可见描述符关联的监视项行数。宿主机还需核对用户映射和相关内核版本的计费规则，不能把容器内显示的用户名直接视为独立的配额边界。
+
+```bash
+pid=24571
+sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches
+sysctl fs.inotify.max_queued_events
+cat "/proc/$pid/uid_map"
+awk '/^inotify wd:/ { count[FILENAME]++ }
+     END { for (file in count) print file, count[file] }' \
+    /proc/"$pid"/fdinfo/[0-9]*
+```
+
+没有监视项的实例不会出现在上述统计中。多个描述符引用同一实例时，还会重复显示相同的监视项。因此，输出适合寻找监视范围较大的对象，不适合直接求和作为用户实际配额消耗。
+
+若事件消费者收到 `IN_Q_OVERFLOW`，表示队列发生溢出，部分变更通知可能已经丢失。此时需要重新扫描受监视目录以校正缓存，并检查消费速度。单纯增加实例配额不能恢复丢失的通知。
+
+## 七、用对照实验验证调整效果
+
+### 比较相同负载下的回落值
+
+可以将测试划分为空闲、升压、稳定和排空四个阶段。每轮固定请求内容、并发连接数、连接复用方式和上游响应时间，只改变一项待验证的配置。记录每个阶段的进程身份和采样时间。
+
+排空阶段应停止新增请求，并等待已知的空闲连接超时、后台任务和延迟清理周期结束。若连接池设计为永久保留最小连接数，则参照值应取预热后的稳定占用，而不是刚启动时的最低值。
+
+假设预热后有 200 个常驻描述符，三轮等量请求排空后的计数依次是 220、240、260。每轮净增 20 个。若每轮恰好包含 20 次上游超时，可再安排一组没有超时的等量请求进行对照。
+
+若正常组维持稳定，而超时组每轮都增加套接字，则可进一步分别触发连接超时、读取超时和客户端取消。只有把增量对应到具体分支，并验证修正后该分支不再留下额外对象，才能确定遗漏关闭的位置。
+
+反过来，若三轮回落值为 220、220、220，且新增的 20 条连接都处于连接池设定的空闲范围内，则数据更符合缓存预热。继续延长空闲期或降低缓存上限，可以检验这一解释。
+
+### 根据剩余时间设计预警
+
+假设软限制为 8192，限制内占用为 6592，剩余 1600 个编号。若最近十秒占用从 5792 增至 6592，平均净增速为每秒 80 个。按当前趋势外推，剩余时间约为 `1600 ÷ 80 = 20` 秒。
+
+若采样间隔为 30 秒，下一次采样前就可能出现分配失败。若从检测到完成分流需要 15 秒，还需为采样延迟和流量波动预留时间。此时固定百分比阈值未必能提供足够的响应窗口。
+
+增长率为零或负数时，不宜计算耗尽时间。连接池达到上限后，描述符曲线也可能保持水平，但等待时间和拒绝数仍在增加。告警需要同时覆盖资源余量、调用失败次数和请求排队时间。
+
+### 验证调整没有转移瓶颈
+
+提高单进程限制后，应在相同负载下比较成功接收的连接数、上游新建连接数、请求完成率和内存占用。若 `EMFILE` 消失而上游排队明显增加，说明更多请求进入了后端，仍需检查后端承载能力。
+
+调整监听队列时，应分别测试短时突发和持续过载。前者关注突发结束后队列能否及时排空，后者关注等待时间是否超过客户端超时。客户端已放弃的请求即使最终被接收，也不能计为有效吞吐。
+
+判断修订是否有效，关键在于原先失败的操作能否持续成功，以及负载撤除后资源是否按设计释放。若只有重启后计数下降，而同一错误路径仍造成固定增量，提高上限改变的只是下一次耗尽的时间。

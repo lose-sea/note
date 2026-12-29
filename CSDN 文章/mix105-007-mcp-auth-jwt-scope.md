@@ -1,405 +1,407 @@
 # MCP 工具级权限隔离实战：JWT Scope 透传与最小权限校验
 
-> 上线第一周，我们的客服 Agent 在一次正常会话里，顺手调了运维 MCP Server 上的删库工具，只因为所有工具共用了同一把高权限 API Key。
-> 大模型本身没有权限边界，提示词里的「禁止调用」在注入攻击面前形同虚设。
-> 这篇文章记录我把整套 MCP 链路改成 JWT Scope 透传与最小权限校验的完整落地过程，覆盖架构、令牌规范、网关拦截、行级隔离和六个生产踩坑。
+同一个工单编号 `T-17` 可以出现在两个租户中。即使访问令牌的签名有效，也包含读取工单的权限，仅凭编号执行查询仍可能返回错误的记录。服务端还需要确定查询所属的租户，以及调用主体与这张工单的关系。
 
-## 一、失控的工具调用与越权事故复盘
+在采用 Streamable HTTP 的 MCP 服务中，`tools/list` 决定客户端能发现哪些工具，`tools/call` 负责请求执行。两个方法可以共用权限规则，但列表中出现过某个名称，不能作为后续执行的授权凭据。
 
-过去半年，越来越多团队把内部数据库、工单系统和部署脚本封装成 MCP（Model Context Protocol）Server 暴露给 Agent。接入效率确实高，但安全债往往藏在「先跑通再说」的那一行静态密钥里。
+## 一、从一张工单划分授权边界
 
-### 1.1 共享凭证酿成的事故
+### 同名工单的可见范围
 
-我接手过一个内部研发助手项目，早期只有一个 MCP 聚合服务，配置文件里躺着一枚权限拉满的超级 Token。无论是查文档的新人，还是有发布权限的 SRE，请求到达后端时都顶着同一个身份。
+假设工单服务允许经办人读取分配给该账号的工单，并在处理中的工单上追加内部备注。已关闭的工单仍可查阅，但不允许再写备注。读取标题与追加备注分别授权，读取结果不包含内部备注。
 
-某次测试环境演练时，用户粘贴了一段带隐藏指令的报错日志，要求助手「总结异常原因」。模型解析后误判了上下文，直接调用了同进程暴露的 `execute_sql` 工具，试图清空一张缓存表。
+下表给出一组固定的测试记录。工单以租户和编号组成联合主键，经办人字段存储指定签发方下的主体标识。为便于核对结果，每条记录的标题均不同。
 
-所幸那是预发库，没有造成线上资损。但复盘时我们发现三个致命问题：无法区分真实操作人、无法限制单个会话可用的工具集合、审计日志里所有动作都记在同一个机器人账号名下。
+| 租户 | 编号 | 经办人 | 状态 | 标题 |
+| :--- | :--- | :--- | :--- | :--- |
+| A | T-17 | u7 | open | 更换收件地址 |
+| A | T-18 | u8 | open | 补开发票 |
+| A | T-19 | u7 | closed | 取消订阅 |
+| B | T-17 | u7 | open | 修改联系人 |
 
-### 1.2 为何不能只靠提示词
+以租户 A 的 `u7` 为例，只读令牌应能查到“更换收件地址”和“取消订阅”。如果只按经办人过滤，结果会多出“修改联系人”；如果只按租户过滤，则会多出“补开发票”。
 
-事故后第一反应往往是加固 System Prompt，比如写上「仅允许查询，严禁写入或删除」。我实测过，这种软约束在正常场景能挡住九成误操作，但在间接触发提示词注入时几乎没有抵抗力。
+这组数据特意复用了主体和编号。若所有测试记录都使用不同编号，按编号查询的实现即使缺少租户条件，也可能在仅检查正常返回值的测试中通过。
 
-更现实的问题是，即便模型完全听话，服务端也缺少可审计的确定性边界。安全合规评审不会接受「我们相信大模型不会乱点按钮」作为控制措施。
+### 工具权限与对象权限
 
-因此，我的结论非常明确：权限必须下沉到协议与服务端，以确定性的 JWT 声明和策略引擎做硬拦截，模型只负责在「已被允许看见的工具」里做选择。
+工具权限回答某类动作是否可用，对象权限回答动作能否作用于指定记录。追加备注还需要判断工单的当前状态。状态可能在两次调用之间改变，因此读取时得到的状态不能代替写入时的检查。
 
-## 二、零信任下的分层鉴权架构设计
+假设模型接收到的任务是概括工单标题，而标题中恰好包含要求追加备注的文字。模型可能据此生成写入请求。只读任务若使用仅含读取权限的令牌，服务端无需判断这段文字的意图即可拒绝写入。
 
-把权限真正关进笼子，核心原则是让 Agent Host 不再持有长期高权限凭证，而是把用户身份收敛成短生命周期、受众受限的访问令牌，沿调用链逐跳校验。
+如果所有请求共用一枚具备读写权限的服务密钥，后端只能从密钥识别服务。即使请求参数另附账号和租户，未经过可信身份系统绑定的字段也不能证明调用者有权代表该账号。
 
-### 2.1 三段式身份透传链路
+服务身份仍可用于验证连接来源。例如，双向 TLS 可以证明请求来自已登记的代理进程。至于这次调用代表哪个主体、获准访问什么资源，则需要独立的委托授权信息。
 
-我最终落地的是三段式链路：前端/客户端向认证中心获取用户态令牌；Agent Host 通过令牌交换拿到仅针对目标 MCP Server 的子令牌；MCP Gateway 与 Tool Server 分别完成网关粗检与工具精检。
+## 二、沿资源边界传递授权信息
 
-下面这张时序图展示了从用户发起对话，到真正访问底层数据库的完整鉴权与透传路径。
+### 访问令牌的目标资源
+
+此处的 Scope 透传指保留授权范围的语义。访问令牌只发送给签发时指定的资源服务器。工单服务不接受面向前端应用的身份令牌，也不把收到的 Bearer 令牌转交给另一个独立的业务接口。
+
+假设工单服务的规范资源标识为 `https://tickets.example.com/mcp`。客户端在授权和令牌请求中按 RFC 8707 使用 `resource` 指定该资源，授权服务器根据授权记录决定最终授予的范围。
+
+在这个部署中，网关是工单资源服务器的反向代理，和工具处理进程共用一个对外资源标识。图中省略了授权发现和 MCP 初始化过程，虚线表示响应，实线表示请求或内部检查。
 
 ```mermaid
 sequenceDiagram
-    participant U as 用户终端
-    participant A as Agent Host
-    participant I as 认证中心/STS
-    participant G as MCP Gateway
-    participant S as MCP Tool Server
-    participant D as 业务数据库(RLS)
-
-    U->>A: 发起请求(附带用户JWT)
-    A->>I: Token Exchange(目标aud+所需scope)
-    I-->>A: 签发短时子JWT(ttl=5m)
-    A->>G: tools/list + Bearer 子JWT
-    G-->>A: 按scope过滤后的工具列表
-    A->>G: tools/call(tool,args) + 子JWT
-    G->>S: 校验通过后透传JWT与TraceID
-    S->>S: 校验tool所需scope与参数白名单
-    S->>D: 注入tenant_id执行查询
-    D-->>S: 仅返回当前租户数据行
-    S-->>A: 返回脱敏结果并写审计日志
+    participant H as MCP 客户端
+    participant A as 授权服务器
+    participant G as 工单入口
+    participant S as 工具处理进程
+    participant D as 工单数据库
+    H->>A: 申请工单资源的读取权限
+    A-->>H: 返回面向工单服务的访问令牌
+    H->>G: tools/list 携带令牌
+    G->>S: 同一资源内转发请求
+    S->>S: 验证令牌并筛选工具
+    S-->>G: 可见工具及参数模式
+    G-->>H: 返回列表
+    H->>G: tools/call 携带当前令牌
+    G->>S: 转发调用及跟踪标识
+    S->>S: 重新授权并校验参数
+    S->>D: 在事务内设置身份并查询
+    D-->>S: 返回可见行
+    S-->>G: 返回允许公开的字段
+    G-->>H: 返回工具结果
 ```
 
-这条链路的好处在于职责非常清晰。Agent Host 只管编排对话，永远拿不到数据库密码；MCP Server 不必自己维护用户表，只信任认证中心公钥签发的短期凭证。
+如果网关本身就是独立的 MCP 服务器，而后端是另一个受保护资源，图中的内部转发便不再适用。网关作为下游客户端，需要取得面向下游的独立访问令牌，并由下游验证受众。
 
-### 2.2 令牌交换与受众隔离
+### 委托范围的计算方法
 
-很多团队刚做透传时，会图省事把前端登录的原始 JWT 原封不动塞进 MCP 请求头。这其实留了一个隐患：叫做「受众漂移」和「令牌放大」。
+支持 RFC 8693 的授权服务器可以通过令牌交换签发下游凭据。令牌交换是部署选项，并非每次 MCP 调用的必经步骤。是否允许某个客户端代表指定主体换取凭据，由授权服务器的委托策略决定。
 
-如果前端 JWT 的 `scope` 包含了订单读写、邮件发送和文档管理，一旦某个第三方 MCP Server 被攻破，攻击者就能拿着这枚透传令牌去横向调用你的其他内部微服务。
+假设主体获准读取和备注，客户端只获准读取，任务申请读取和备注。在三者使用同一权限词表时，三个集合的交集仅剩读取。若任务要求两项权限同时具备，客户端应报告授权不足，而不能把部分授权解释为全部获准。
 
-我的做法是在 Agent Host 与 MCP Gateway 之间强制走 OAuth 2.0 Token Exchange（RFC 8693）。每次只申请目标 `aud`（受众）对应的窄令牌，把有效期压到 300 秒以内，同时把 `scope` 裁剪到当前任务真正需要的最小集合。
+上下游词表不同时，需要先做显式映射。例如，上游的“处理工单”可以映射为下游的读取和备注，但不能据此推出批量导出。映射缺失时拒绝授权，避免按字符串前缀推断动作之间的包含关系。
 
-### 2.3 工具元数据与策略分离
+令牌交换也不自动保证有效期缩短。若本地要求委托不得超过原授权期限，而上游令牌还剩 45 秒，下游策略上限为 300 秒，则下游最多签发 45 秒。计算时还要扣除换取凭据期间已经消耗的时间。
 
-工具多了以后，把鉴权逻辑硬编码进每个函数体很快会失控。我在项目里约定：工具声明文件只描述「它是什么、需要什么权限」，策略文件集中维护「哪个角色或客户端允许拿到这些权限」。
+### 凭据形式与撤销时效
 
-下表对比了我们在选型阶段评估过的三种 MCP 鉴权方案，数据来自内部压测环境（单节点 200 QPS 混合工具调用）。
+访问令牌可以是由资源服务器本地验证的 JWT，也可以是不透明字符串。后者通常由资源服务器调用内省端点查询有效性。两种方式都能表达工具权限，能否隔离数据行则取决于业务查询和数据库策略。
 
-| 对比维度 | 静态共享 API Key | Opaque Token 集中内省 | JWT Scope 透传 + STS |
+| 验证方式 | 每次请求依赖 | 授权变更何时可见 | 故障时的判断依据 |
 | :--- | :--- | :--- | :--- |
-| 身份可追溯性 | 无（全员同身份） | 强（可查真实用户） | 强（含 sub 与 act 链） |
-| 权限粒度 | 全局粗粒度 | 可按工具控制 | 工具 + 参数 + 数据行 |
-| 单次鉴权延迟 | < 0.2 ms | 3.5 ~ 8.0 ms | 0.4 ~ 1.2 ms |
-| 横向泄露爆炸半径 | 极高（全系统沦陷） | 中（依赖撤销速度） | 低（受 aud 与短 ttl 限制） |
-| 认证中心压力 | 无 | 高（每次调用必回源） | 低（仅换票与 JWKS 刷新） |
-| 运维与改造成本 | 极低 | 中（需维护内省集群） | 中高（需改造 STS 与网关） |
+| 本地验证签名 | 可信公钥与本地时钟 | 已签发声明通常保留到过期 | 是否仍有可用的可信公钥 |
+| 在线内省 | 授权服务器返回的活动状态 | 取决于状态更新与缓存 | 超时不能视为活动状态 |
+| 本地验签并查撤销记录 | 公钥及共享撤销状态 | 取决于记录传播与查询缓存 | 按动作规定状态不可用时的处置 |
 
-对于并发不高、且有强即时吊销诉求的内部高危工具，我会在 JWT 校验之外叠加一层 Redis 黑名单查询，兼顾低延迟与秒级封禁能力。
+假设每秒有 200 次请求，每次都在线内省一次，则每秒产生 200 次内省调用。若一个固定的十秒区间内只有 50 枚不同令牌，缓存初始为空，每枚令牌仅首次查询且区间内不失效，则共需查询 50 次。
 
-## 三、细粒度权限模型与令牌结构规范
+后一种计算假定相同令牌的并发查询会合并，且缓存由所有实例共享。独立副本各自缓存时，同一令牌可能在多个副本上首次出现。缓存减少了查询次数，也会延后撤销结果的可见时间。
 
-有了链路架构，第二步是把权限词表定清楚。词表设计得太粗，隔离形同虚设；设计得太碎，运维人员天天都在工单里审批权限。
+## 三、定义可验证的令牌与权限词表
 
-### 3.1 四段式命名空间设计
+### 权限名称与组合条件
 
-经过两轮迭代，我定下了 `mcp:<domain>:<resource>:<action>` 的四段式命名规范。前缀 `mcp` 用于和其他业务 API 的 scope 区分，避免和现有微服务权限表发生命名冲突。
+示例采用 `mcp:业务域:资源:动作` 的本地命名约定。冒号仅用于组织名称，OAuth 不赋予层级继承语义。权限值区分大小写，服务端按完整字符串比较，不对未知名称做模糊匹配。
 
-例如，读取工单摘要是 `mcp:ticket:summary:read`，创建工单是 `mcp:ticket:order:write`，而导出全量明细则是 `mcp:ticket:export:admin`。看到字符串，研发和安全同学都能立刻判断影响面。
+工单详情对应 `mcp:ticket:detail:read`，内部备注对应 `mcp:ticket:comment:write`。追加备注需要同时具备两项权限，因为该工具按业务规则只允许经办人为可读的工单写备注。
 
-### 3.2 读写分离与高危标记
-
-大模型最容易出错的地方在于「误把写操作当成查操作」，尤其是接口命名含糊时。因此我在规范里硬性要求：所有会改变外部状态的工具，必须独立使用 `write`、`delete` 或 `admin` 结尾的 scope。
-
-哪怕一个工具只是「给某条工单加一条内部备注」，也不能挂在 `read` 权限下。同时，凡是涉及资金、删库、发全员邮件的工具，统一打上 `risk_level: high` 标签，网关强制要求令牌包含二次确认声明 `acr=mfa`。
-
-下表是一份可直接套用的工具级 Scope 风险分级矩阵。
-
-| 工具名称 | 绑定 Scope | 风险等级 | 默认 TTL | 是否要求 MFA | 额外参数约束 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `kb_search_docs` | `mcp:kb:doc:read` | 低 | 300 s | 否 | `top_k <= 20` |
-| `ticket_get_detail` | `mcp:ticket:order:read` | 低 | 300 s | 否 | 校验 `tenant_id` |
-| `ticket_add_comment` | `mcp:ticket:comment:write` | 中 | 180 s | 否 | 禁止外部 URL |
-| `order_apply_refund` | `mcp:order:refund:write` | 高 | 60 s | 是 | 单笔金额 <= 500 |
-| `sql_query_readonly` | `mcp:db:analytics:read` | 中 | 120 s | 否 | 仅限 SELECT 与 LIMIT |
-| `deploy_rollback_svc` | `mcp:ops:release:admin` | 极高 | 60 s | 是 | 需人工审批票据 |
-
-### 3.3 令牌声明与过期窗口
-
-为了同时满足权限校验与事后溯源，我建议把子令牌的 Payload 控制在精简但自洽的字段集里。下面是一份脱敏后的生产令牌载荷示例，注意 `act` 字段完整记录了「哪个 Agent 代理了哪位用户」。
-
-```json
-{
-  "iss": "https://auth.internal.example",
-  "aud": "mcp://ticket-server.prod",
-  "sub": "user:u_88421",
-  "azp": "agent-host-cs-prod",
-  "act": { "sub": "svc:cs-agent-v2" },
-  "tenant_id": "t_acme_01",
-  "scope": "mcp:ticket:order:read mcp:kb:doc:read",
-  "acr": "pwd",
-  "jti": "9f2a4c7e-6d1b-4c8e-a3b2-1190df82a10c",
-  "iat": 1766649600,
-  "exp": 1766649900
-}
-```
-
-这里有三个容易被忽略的细节：`aud` 必须精确指向当前 MCP Server 的 URI；`scope` 必须用空格分隔的标准字符串（遵循 RFC 6749）；`exp - iat` 建议控制在 60～300 秒，避免令牌在对话上下文里长期存活。
-
-此外，我禁止在 JWT 里塞入角色数组以外的大体积业务对象，例如部门树或菜单清单。这样可以把 HTTP Header 稳定压在 1.5 KB 以内，防止反代或云网关直接返回 431 错误。
-
-## 四、网关层校验与动态工具列表裁剪
-
-很多人把 JWT 校验只做在 `tools/call` 阶段，却忽略了 `tools/list`。其实这会导致两个问题：一是把无权使用的工具说明书暴露给潜在攻击者，二是白白浪费模型上下文 Token，还诱导模型反复调用然后报错。
-
-### 4.1 签名验真与防重放
-
-在 MCP Streamable HTTP 网关入口，我使用独立中间件统一完成四步验真：确认签名算法白名单（仅允许 `RS256` 或 `ES256`，彻底拒绝 `none` 与对称算法混淆）、校验 `iss` 与 `aud`、检查 `exp/nbf` 时钟容差（≤30 秒）、核对 `jti` 是否命中吊销黑名单。
-
-下面是我精简后的 Python 验真中间件核心逻辑，基于 `PyJWT` 与 `contextvars` 实现请求级身份隔离。
-
-```python
-import jwt
-from contextvars import ContextVar
-
-auth_ctx: ContextVar[dict] = ContextVar("auth_ctx", default={})
-
-def verify_mcp_jwt(token: str, jwks_client, expected_aud: str) -> dict:
-    key = jwks_client.get_signing_key_from_jwt(token).key
-    claims = jwt.decode(
-        token,
-        key=key,
-        algorithms=["RS256", "ES256"],
-        audience=expected_aud,
-        issuer="https://auth.internal.example",
-        options={"require": ["exp", "iat", "sub", "aud", "iss", "jti"]},
-        leeway=30,
-    )
-    scopes = set(claims.get("scope", "").split())
-    claims["scope_set"] = scopes
-    return claims
-```
-
-之所以用 `ContextVar` 而不是全局变量，是因为异步框架下同一事件循环会并发处理多个租户的请求。使用 `ContextVar` 可以保证在协程切换时身份上下文绝不串台。
-
-### 4.2 列表返回前先做过滤
-
-当 Agent 请求 `tools/list` 时，网关会拿 `claims["scope_set"]` 去匹配每个工具的声明策略。用户没有对应 scope 的工具，直接从响应数组里剔除，模型根本不会知道这个工具存在。
-
-这样做有个意外收获：我们的客服 Agent 在启用动态裁剪后，平均每轮对话少注入了 18 个无关工具的 JSON Schema，输入 Token 成本直接下降了约 24%，工具选错率也跟着降了一半。
-
-### 4.3 多租户上下文强制注入
-
-多租户系统里最危险的参数就是 `tenant_id`。我的铁律是：永远不要让大模型在工具入参里自己填写 `tenant_id`，哪怕在提示词里写明「请填当前用户租户」也不行。
-
-正确的做法是从经过验真的 JWT Claims 里直接读取 `tenant_id` 和 `sub`，在网关或服务端内部强行覆写执行上下文。如果模型传参里硬塞了另一个租户编号，直接拒绝并返回审计告警，而不是静默忽略。
-
-下面是我们在策略仓库维护的一份声明式 YAML 配置，方便安全团队提交 PR 评审权限变更。
+如果另有仅接收外部反馈的入口，提交者可能没有阅读内部工单的权限。该入口应单独定义提交动作和返回字段，不能为了复用追加备注工具而给提交者附加详情读取权限。
 
 ```yaml
-version: "1.0"
+version: 3
 default_action: deny
 tools:
   ticket_get_detail:
-    required_scopes:
-      - mcp:ticket:order:read
-    require_tenant_match: true
-    risk_level: low
-    rate_limit_per_min: 60
-  order_apply_refund:
-    required_scopes:
-      - mcp:order:refund:write
-    require_mfa: true
-    max_arg_amount: 500
-    risk_level: high
-    rate_limit_per_min: 5
+    all_of:
+      - mcp:ticket:detail:read
+    fields: [ticket_id, title, status]
+  ticket_add_comment:
+    all_of:
+      - mcp:ticket:detail:read
+      - mcp:ticket:comment:write
+    allowed_status: [open]
+    max_comment_chars: 500
 ```
 
-把策略抽离成 YAML 还有个好处：CI 流水线可以自动校验每个新注册的 MCP 工具是否都有对应条目。没有策略的工具默认 `deny`，彻底杜绝「新上线工具忘配权限直接裸奔」。
+策略加载阶段需要拒绝重复键、空权限数组、未知条件和不存在的处理函数。空集合是任意集合的子集，若把漏填的 `all_of` 转换为空集合，常见的子集判断就会意外放行。
 
-## 五、服务端执行拦截与数据行级隔离
+字段列表和状态限制需要由查询层与写入层实际执行。仅把配置解析成字典不会产生过滤效果。策略加载器可将工具名、处理函数和校验规则绑定为同一份只读快照，单次请求始终使用同一个版本。
 
-网关挡住了第一道门，但按纵深防御原则，Tool Server 必须假设网关可能被内网旁路或配置漂移。所以服务端自己还要再锁两道闸：函数级装饰器和数据库行级策略（RLS）。
+### 访问令牌的声明约定
 
-### 5.1 装饰器绑定最小权限
+以下载荷采用 RFC 9068 的 JWT 访问令牌形式，另加业务声明 `tenant_id`。示例时间刻意固定，便于使用测试时钟验证边界。该 JSON 不含签名，不能直接用于认证。
 
-我在所有 MCP Tool Server 里强制复用同一套 `@require_scope` 装饰器。它不仅在调用前做二次校验，还会在服务启动时把元数据注册给 `tools/list` 过滤器，做到「定义即策略、单点真相」。
+```json
+{
+  "iss": "https://auth.example.com",
+  "aud": "https://tickets.example.com/mcp",
+  "sub": "u7",
+  "client_id": "ticket-assistant",
+  "tenant_id": "A",
+  "scope": "mcp:ticket:detail:read",
+  "jti": "test-ticket-a-007",
+  "iat": 1800000000,
+  "exp": 1800000300
+}
+```
+
+`sub` 表示主体，`client_id` 标识取得令牌的客户端。若服务接受多个签发方，需要用签发方与主体的组合定位账号。仅按 `sub` 合并记录，可能把两个身份域中同名的账号视为同一人。
+
+委托场景可通过 `act` 表达当前代理主体。客户端标识和代理主体的语义不同，不能从其中任意一个字段推断完整代理链。缺少委托声明时，依赖该声明的操作不应自动降级为普通用户调用。
+
+租户声明由授权服务器根据已验证的成员关系签发。一个账号属于多个租户时，示例限定每枚令牌只选一个活动租户。切换租户需要重新确认成员关系并获取相应令牌，同时隔离原租户的会话缓存。
+
+### 有效期与时间边界
+
+将验证时钟固定在 `1800000299`，示例令牌距到期还有一秒。若不设置时钟容差，到达 `1800000300` 时就应拒绝。有效期检查使用当前时间，不能只验证过期时间与签发时间的差值。
+
+若验证器配置了五秒容差，过期边界也可能向后移动五秒。容差用来吸收节点时钟差异，不是刷新令牌的宽限期。存在 `nbf` 时还要检查生效下界，避免尚未生效的令牌被提前接受。
+
+## 四、在请求入口验证身份与工具范围
+
+### 签名与声明的校验顺序
+
+示例限定单一签发方、单一字符串受众和 RS256 签名。公钥来自预先配置的可信密钥集。令牌头中的 `kid` 仅用于选择候选公钥，不能决定下载公钥的地址，也不能更改服务端允许的算法。
+
+下列函数使用 PyJWT 2.10 的接口。参数 `keys` 是已经筛选过用途和算法的 RSA 验签公钥映射。头部预检只能排除格式不合规的输入，身份信息必须在签名与声明验证通过后才能使用。
 
 ```python
-from functools import wraps
+import jwt
 
-TOOL_SCOPES: dict[str, set[str]] = {}
-
-def require_scope(*needed: str, require_mfa: bool = False):
-    need_set = set(needed)
-    def deco(fn):
-        TOOL_SCOPES[fn.__name__] = need_set
-        @wraps(fn)
-        async def wrapper(*args, **kwargs):
-            ctx = auth_ctx.get()
-            if not ctx or not need_set.issubset(ctx.get("scope_set", set())):
-                raise PermissionError(f"missing scope: {sorted(need_set)}")
-            if require_mfa and ctx.get("acr") != "mfa":
-                raise PermissionError("mfa step-up required")
-            return await fn(*args, **kwargs)
-        return wrapper
-    return deco
+def verify(token, keys):
+    h = jwt.get_unverified_header(token)
+    kid = h.get('kid')
+    if h.get('typ') not in ('at+jwt', 'application/at+jwt'):
+        raise jwt.InvalidTokenError('type')
+    if not isinstance(kid, str) or not kid or kid not in keys:
+        raise jwt.InvalidTokenError('key')
+    required = 'iss aud sub client_id tenant_id scope iat exp jti'.split()
+    return jwt.decode(
+        token, keys[kid], algorithms=['RS256'],
+        issuer='https://auth.example.com',
+        audience='https://tickets.example.com/mcp',
+        options={'require': required, 'strict_aud': True},
+        leeway=0,
+    )
 ```
 
-这里故意没有使用「满足任一 scope 即可」的 `any` 逻辑，而是用 `issubset` 强制要求全部满足。这样当一个复合操作同时涉及「读订单」和「写备注」时，缺任何一项都会立即 fail-closed 拦截。
+`require` 检查声明是否存在，不保证业务字段类型、取值范围和成员关系正确。示例还限制整数时间戳、令牌寿命与已登记客户端。下段函数在 `verify` 成功后执行，返回只读权限集合。
 
-### 5.2 参数级白名单二次校验
+```python
+import re
 
-仅有 scope 还不够。拿到 `mcp:db:analytics:read` 的会话，如果工具接收裸 SQL 字符串，依然可能通过分号拼接或 `UNION SELECT` 越权读表。
+def scopes_for(c):
+    for field in ('sub', 'tenant_id', 'jti'):
+        if not isinstance(c[field], str) or not c[field].strip():
+            raise ValueError(field)
+    if c['client_id'] != 'ticket-assistant':
+        raise ValueError('client')
+    if any(type(c[k]) is not int for k in ('iat', 'exp')):
+        raise ValueError('time')
+    if not 0 < c['exp'] - c['iat'] <= 300:
+        raise ValueError('lifetime')
+    raw = c['scope']
+    if not isinstance(raw, str) or not re.fullmatch(
+        r'[a-z:]+(?: [a-z:]+)*', raw
+    ):
+        raise ValueError('scope')
+    return frozenset(raw.split(' '))
+```
 
-我踩过这个坑后，把所有高敏感工具从「自由字符串参数」改成了强类型结构体：日期区间不超过 31 天、返回行数上限写死 200 行、文件路径先做 `resolve()` 确认严格落在允许的根目录前缀内。
+正则只接受示例词表使用的小写字母和冒号，以单个普通空格分隔。这个子集比 OAuth 允许的字符范围窄。接入含数字或连字符的权限词表时，需要同步调整签发端和验证端的格式约定。
 
-对于实在无法结构化的分析查询，则在执行层使用只读数据库账号，并配合 AST 解析器确认只含单一 `SELECT` 语句且仅访问白名单视图。
+入口应捕获令牌验证异常及非法字段引发的类型、数值错误，终止请求并返回统一的无效凭据响应。密钥服务超时属于依赖故障，若本地没有可用的可信密钥，应停止处理并区分记录故障原因。
 
-### 5.3 数据库层开启行级策略
+### 列表过滤与调用复核
 
-最后一道兜底落在 PostgreSQL。即使业务代码哪天漏写了一个 `WHERE tenant_id = ?`，数据库引擎也会按当前事务注入的会话变量自动过滤数据行。
+假设 `rules` 来自已验证的策略快照。下面的函数只判断工具需要的权限是否齐全，既可用于筛选列表，也可在调度前检查指定名称。它不读取数据库，因此返回真值只意味着可以进入参数和对象校验阶段。
 
-下面这段 SQL 同时创建了行级安全策略和不可篡改的工具审计表。注意使用 `FORCE ROW LEVEL SECURITY`，防止表拥有者身份绕过限制。
+```python
+def eligible(name, granted, rules):
+    rule = rules.get(name)
+    if rule is None:
+        return False
+    needed = frozenset(rule['all_of'])
+    return bool(needed) and needed <= granted
+
+read = 'mcp:ticket:detail:read'
+write = 'mcp:ticket:comment:write'
+rules = {
+    'ticket_get_detail': {'all_of': [read]},
+    'ticket_add_comment': {'all_of': [read, write]},
+}
+assert eligible('ticket_get_detail', {read}, rules)
+assert not eligible('ticket_add_comment', {write}, rules)
+assert eligible('ticket_add_comment', {read, write}, rules)
+assert not eligible('unknown', {read, write}, rules)
+```
+
+列表分页应先筛选可见工具，再按稳定顺序截取页面。假设目录依次包含读取、备注和搜索，分页大小为二，只读主体可见读取和搜索。先分页再过滤会让第一页只剩读取，甚至可能让客户端误以为目录已经结束。
+
+游标需要绑定权限集合、租户、主体及策略版本。若目录还取决于客户端类型，缓存键也应包含客户端标识。权限变化后旧游标失效，重新枚举比继续使用原偏移量更容易保证结果一致。
+
+客户端可能保存上一次会话的工具描述，也可能直接指定工具名称。因此，调用处理器必须根据本次请求的访问令牌重新计算权限。MCP 会话标识用于关联会话，不能替代每次 HTTP 请求携带的凭据。
+
+### 工具请求与错误分层
+
+在已完成初始化的会话中，客户端向协商好的 MCP 端点发送 JSON-RPC 请求。下例是请求体，`tools/call` 是方法名，`ticket_get_detail` 是工具名，两者都不是必须追加到端点后的路径。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "tools/call",
+  "params": {
+    "name": "ticket_get_detail",
+    "arguments": {"ticket_id": "T-17"}
+  }
+}
+```
+
+受保护端点缺少有效凭据时返回 HTTP 401，并用 `WWW-Authenticate` 提供相应的认证质询。示例在 HTTP 授权层识别已登记工具的权限不足，返回 403 和 `insufficient_scope`，不进入处理函数。
+
+进入协议层后，未知工具可按无效参数处理。业务执行失败还可能表现为工具结果中的 `isError: true`。测试需要同时解析 HTTP 状态、JSON-RPC 错误和工具结果，不能把所有 HTTP 200 都统计为操作成功。
+
+## 五、用事务约束租户与工单归属
+
+### 参数模式与身份来源
+
+详情工具只接受 `ticket_id`，取值必须完整匹配 `T-[1-9][0-9]{0,8}`。参数模式禁止额外属性，服务端在执行前再次验证。若参数中出现 `tenant_id` 或 `sub`，应当拒绝该请求，而不是合并到已验证的身份上下文中。
+
+备注工具另收一段文本，去除首尾空白后按 Unicode 码点计数，允许一到五百个码点。字节长度与码点数量并不相同，传输层还需单独限制请求体大小。文本作为参数绑定，不能拼接成 SQL 语句。
+
+服务端把主体和租户作为独立的请求上下文传给数据访问函数。采用异步框架时，可显式传参以避免依赖进程级可变状态。若使用 `ContextVar`，请求结束时要恢复原值，并注意新建任务可能继承创建时的上下文。
+
+### 行级策略与数据库角色
+
+假设 PostgreSQL 中已有 `tickets` 表，`tenant_id`、`assignee` 与 `ticket_id` 均为非空文本，运行角色为 `ticket_reader`。下例由表所有者执行，只向读取角色开放策略判断和详情查询所需的列。
 
 ```sql
 ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tickets FORCE ROW LEVEL SECURITY;
+GRANT SELECT (tenant_id, assignee, ticket_id, title, status)
+    ON tickets TO ticket_reader;
 
-CREATE POLICY tenant_isolation ON tickets
-  USING (tenant_id = current_setting('app.tenant_id', true));
-
-CREATE TABLE audit_tool_calls (
-  id BIGSERIAL PRIMARY KEY,
-  ts TIMESTAMPTZ NOT NULL DEFAULT now(),
-  trace_id TEXT NOT NULL,
-  sub TEXT NOT NULL,
-  tenant_id TEXT NOT NULL,
-  tool_name TEXT NOT NULL,
-  decision TEXT NOT NULL,
-  reason TEXT
-);
+CREATE POLICY assigned_ticket_read ON tickets
+    FOR SELECT TO ticket_reader
+    USING (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+        AND assignee = NULLIF(current_setting('app.subject', true), '')
+    );
 ```
 
-每次工具调用开启数据库事务后，先执行 `SELECT set_config('app.tenant_id', $1, true)`，第三个参数 `true` 表示仅在当前事务内生效。连接归还连接池后变量自动清零，不会污染下一个用户的查询。
+`current_setting` 的第二个参数为真时，缺失的设置返回空值。`NULLIF` 还把空字符串转为空值。此时相等比较不能得到真值，因而在仅有这条适用策略时，缺失任一身份字段都不会返回记录。
 
-## 六、密钥轮转、容器加固与网关限流
+多条适用的宽松策略默认按逻辑或组合。若另加一条允许读取本租户全部工单的宽松策略，经办人条件就可能失去作用。检查权限时需要列出实际角色通过成员关系获得的全部策略，而非只检查新增的一条。
 
-权限模型再严谨，如果运行底座和网关反代存在低级漏洞，一样会被绕过。上线前我重点收紧了三件事：JWKS 密钥轮转、容器最小权限和工具维度限流。
+`FORCE ROW LEVEL SECURITY` 使表所有者通常也受行级策略约束，但超级用户和带有 `BYPASSRLS` 属性的角色仍可绕过策略。运行账号不应拥有这些能力，也不应拥有修改表结构和策略的权限。
 
-### 6.1 无感密钥轮转与缓存
+### 连接复用与事务作用域
 
-认证中心一般每 30～90 天轮转一次非对称签名密钥。如果 MCP Server 启动时把公钥写死在配置文件里，密钥一换，全站工具调用会瞬间集体报 401。
+下段代码采用 Psycopg 3 的参数形式，连接从连接池取出时处于空闲状态。身份设置和业务查询必须使用同一连接、同一事务。示例中的 `c` 是已完成验证的声明，`ticket_id` 已通过参数校验。
 
-我的标准做法是通过 `jwks_uri` 动态拉取公钥并按 `kid` 缓存 10 分钟。当遇到未知 `kid` 时，先限流（例如每分钟最多触发 1 次）主动刷新 JWKS，既支持平滑双钥过渡，又防止攻击者伪造随机 `kid` 把认证中心打挂。
-
-### 6.2 容器隔离与只读运行
-
-跑 MCP Tool Server 的容器本身也要贯彻最小权限。特别是包含代码执行、文档解析或命令行包装的服务，一旦出现解析漏洞，黑客拿到容器 root 就能直接读取内存或环境变量里的密钥。
-
-下面是我生产环境使用的加固版 Dockerfile 模板：非 root UID 运行、禁止安装编译期多余工具、默认关闭 Python 字节码写入，便于配合 K8s 的 `readOnlyRootFilesystem: true`。
-
-```dockerfile
-FROM python:3.12-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-RUN groupadd -r mcp && useradd -r -g mcp -u 10001 mcp
-WORKDIR /app
-COPY --chown=mcp:mcp requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=mcp:mcp src/ ./src/
-USER 10001:10001
-EXPOSE 8080
-CMD ["uvicorn", "src.server:app", "--host", "0.0.0.0", "--port", "8080"]
+```python
+def get_ticket(conn, c, ticket_id):
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT set_config('app.tenant_id', %s, true), "
+                "set_config('app.subject', %s, true)",
+                (c['tenant_id'], c['sub']),
+            )
+            cur.execute(
+                'SELECT ticket_id, title, status FROM tickets '
+                'WHERE tenant_id = %s AND assignee = %s AND ticket_id = %s',
+                (c['tenant_id'], c['sub'], ticket_id),
+            )
+            return cur.fetchone()
 ```
 
-配合 K8s 安全上下文时，顺手把 `allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 和 `automountServiceAccountToken: false` 一并打开，能直接砍掉大部分容器逃逸路径。
+`set_config` 的第三个参数为真，表示设置只在当前事务内覆盖原值。提交或回滚后恢复先前设置，不保证恢复为空。若连接原来带有会话级身份，事务结束后旧身份仍可能重新出现。
 
-### 6.3 面向工具的速率限制
+因此，连接池应禁止以会话级设置保存请求身份，并在归还连接前结束未完成的事务。如果调用函数前连接已经处于事务中，嵌套事务可能只是保存点，身份设置的实际寿命要按外层事务判断。
 
-即使权限完全合法，大模型在陷入重试死循环时也可能一秒内连调几十次外部 API。除了按 IP 限流，我强烈建议在网关按 `sub`（用户）或 `jti` 维度单独限流，并禁止访问日志打印完整 `Authorization` 头。
+行级策略主要防止查询遗漏过滤条件。能用运行角色执行任意 SQL 的调用者也可能修改自定义设置，因此不能把该角色交给接收自由 SQL 的工具。统计查询可改为固定视图加受限筛选参数。
 
-```nginx
-limit_req_zone $http_x_mcp_sub zone=mcp_user:10m rate=10r/s;
-log_format mcp_safe '$remote_addr "$request" $status '
-                    'sub=$http_x_mcp_sub tool=$http_x_mcp_tool '
-                    'rt=$request_time';
-server {
-    listen 443 ssl;
-    access_log /var/log/nginx/mcp.log mcp_safe;
-    location /mcp/ {
-        limit_req zone=mcp_user burst=20 nodelay;
-        proxy_set_header Authorization $http_authorization;
-        proxy_pass http://mcp_gateway:8080;
-    }
-}
-```
+### 写入时重新确认状态
 
-这里要特别提醒：反代日志默认不记录 `Authorization` 头，但很多同学排查问题时会手动加上 `$http_authorization`，上线后忘记删掉。这相当于把所有活跃用户的短期令牌明文落盘给了日志平台。
+追加备注涉及工单表和备注表，读取策略不会自动扩展到第二张表。写入角色需要独立的权限设计，备注表要限制可写列，并用包含租户和工单编号的复合外键关联工单，避免同名编号指向错误租户。
 
-## 七、全链路审计与自动化越权演练
+一种实现是由受控写入过程在事务中锁定目标工单，检查租户、经办人和开放状态，再插入备注。关闭工单与改派操作也要更新同一行，使并发修改遵循同一锁定顺序。检查失败时整个事务回滚。
 
-权限系统上线不是终点，真正能让人睡踏实的是「能看见谁在调什么」以及「每次发版都自动试着越权一次」。
+若关闭操作先提交，追加操作获得行锁后应看到已关闭状态并拒绝写入。若追加先取得锁并成功提交，随后关闭仍可成立。两种顺序的结果不同，验收时应明确检查各自允许出现的最终状态。
 
-### 7.1 必须落盘的审计字段
+## 六、控制令牌撤销与重复调用
 
-我要求所有 MCP 工具无论放行还是拒绝，都必须写入结构化审计日志，核心身份字段包括：`trace_id`、`sub`、`azp`、`act`、`tenant_id` 与 `jti`。
+### 密钥轮换的时间窗口
 
-同时记录调用详情与裁决结果：`tool_name`、`required_scope`、`decision`（allow/deny）、`deny_reason`、`latency_ms` 以及入参的 SHA-256 摘要（敏感明文必须脱敏）。
+常规轮换先发布新公钥，待验证节点能够取得新密钥后再启用新私钥签发。旧公钥保留到最后一枚旧令牌不再有效。这个次序可以分别验证新签名能否被识别，以及已有会话能否继续使用旧令牌。
 
-记录 `decision=deny` 尤其重要。平时它能帮我们快速定位哪些业务角色少申请了权限；真遇到探测攻击时，短时间内同一 `sub` 连续触发多个工具的 `deny`，就是最直观的告警信号。
+假设旧密钥最后一次签发发生在 12:00:00，令牌最长寿命为五分钟，验证端另有五秒容差。若各节点时钟一致，旧公钥至少要覆盖到 12:05:05。实际轮换还要考虑配置分发和节点时钟误差。
 
-### 7.2 回归测试与越权探针
+遇到未知 `kid` 时，可以按签发方合并同时发生的刷新请求，并给主动刷新设置最短间隔。刷新后仍找不到匹配公钥的请求不能通过。若密钥已泄露，则应优先停用受影响密钥并使缓存失效，不能沿用常规重叠窗口。
 
-每次合并代码，CI 都会起一套临时 MCP Server，用四类测试令牌跑一遍冒烟脚本：缺 scope、错 `aud`、过期令牌、跨租户参数。只有四类异常请求全部按预期被拒，正常令牌放行，流水线才会变绿。
+### 撤销记录与授权变更
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-URL="https://mcp-staging.internal/mcp/tools/call"
+`jti` 是令牌标识，不是一次性口令。同一枚有效的 Bearer 令牌通常可以调用多次。撤销单枚令牌时，可用签发方和令牌标识组成查询键，记录至少保留到验证端不再接受该令牌为止。
 
-check() {
-  local name="$1" tok="$2" expect="$3"
-  code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "$URL" \
-    -H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
-    -d '{"name":"order_apply_refund","arguments":{"order_id":"o_1","amount":50}}')
-  echo "$name => HTTP $code (expect $expect)"
-  [[ "$code" == "$expect" ]]
-}
-check "no-scope" "$TOK_READ_ONLY" "403"
-check "wrong-aud" "$TOK_WRONG_AUD" "401"
-check "expired" "$TOK_EXPIRED" "401"
-check "valid-mfa" "$TOK_REFUND_MFA" "200"
-```
+退出登录可能只结束浏览器会话，并不一定使所有访问令牌立即失效。撤销刷新令牌可以限制后续续期，但既有访问令牌是否还能使用，取决于资源服务器是否检查在线状态或接收撤销事件。
 
-下表汇总了我们内部红队演练中测出的六类典型越权攻击向量，以及对应的确定性拦截位置。
+工单改派则不必等待令牌过期。假设 `T-17` 从 `u7` 改派给 `u8`，提交后启动的新查询会根据数据库里的经办人判断可见性。若详情来自缓存，缓存也必须核对当前归属或在改派时失效。
 
-| 攻击向量 | 模拟手法 | 期望状态码 | 关键防御点 |
+### 重试请求的幂等边界
+
+假设备注已经提交，但响应在返回客户端之前中断。客户端只知道请求超时，无法判断数据库是否提交。再次发送相同文本不一定是重复操作，因为业务上也可能允许连续追加两条内容相同的备注。
+
+可由客户端为每次业务意图生成独立的幂等键，在重试时复用。服务端按租户、主体、工具和幂等键建立唯一约束，把请求内容摘要、结果标识与备注放在同一事务中保存。相同键对应不同参数时返回冲突。
+
+读取已有结果之前仍需验证当前授权，避免工单改派后从重试缓存返回旧详情。JSON-RPC 的 `id` 负责请求与响应配对，不保证跨会话唯一，因此不适合直接充当业务幂等键。
+
+限流处理的是另一类问题。假设每个主体每分钟允许追加五次备注，按令牌编号计数会在换取新令牌后重新获得额度。按已验证的租户、主体和工具组合计数，才能让同一主体的多枚令牌共享配额。
+
+## 七、用固定数据验证每层授权结果
+
+### 分离认证与业务断言
+
+以开头的四行数据为初始状态，测试时钟固定在 `1800000100`。除特别说明外，主体为租户 A 的 `u7`。声明变体由测试签发方重新签名，避免把修改载荷引起的签名错误误判为受众或过期检查生效。
+
+| 单项变化 | 请求动作 | 期望结果 | 额外断言 |
 | :--- | :--- | :--- | :--- |
-| 间接提示词注入 | 在文档里埋指令诱导删库 | 403 / 不可见 | `tools/list` 裁剪 + 最小 scope |
-| 令牌受众漂移 | 用 A 服务 JWT 调 B MCP | 401 | 强制校验 `aud` 精确匹配 |
-| 算法混淆攻击 | 篡改 Header 为 `none` / `HS256` | 401 | 签名算法白名单仅限 RS/ES256 |
-| 跨租户越权读取 | 入参强传其他 `tenant_id` | 403 | JWT 注入上下文 + PG RLS |
-| 重放已注销令牌 | 登出后复用旧 Bearer JWT | 401 | 短 TTL(≤300s) + `jti` 黑名单 |
-| 路径穿越/SQL 注入 | 参数传入 `../../etc/passwd` | 400 | 强类型白名单 + 路径规范化 |
+| 保持只读令牌 | 列举两个已登记工具 | 仅返回详情工具 | 无备注参数模式 |
+| 保持只读令牌 | 查询 T-17 | 标题为更换收件地址 | 不含内部备注 |
+| 编号改为 T-18 | 查询详情 | 无可见记录 | 与不存在编号的外部响应一致 |
+| 增加租户参数 B | 查询 T-17 | 参数校验失败 | 数据访问函数未执行 |
+| 只读令牌直接调用备注 | 追加到 T-17 | HTTP 403 | 备注数不变 |
+| 改为其他资源的受众 | 查询 T-17 | HTTP 401 | 未进入工具调度 |
+| 时钟移动到过期时刻 | 查询 T-17 | HTTP 401 | 验证容差为零 |
+| 同时授予读写 | 追加到 T-19 | 工具报告状态不允许 | 已关闭工单无新增备注 |
+| 同时授予读写 | 追加到 T-17 并以同一键重试 | 两次指向同一条备注 | 备注数只增加一条 |
 
-## 八、六个高频坑与上线前检查清单
+拒绝类用例还要配套成功对照。若数据库连接不可用，所有写入测试都可能观察到备注数不变。只有同一初始数据下的合法写入能提交，才能排除环境故障导致的假通过。
 
-整套方案从试点到全量推广用了六个星期，期间几乎把该踩的坑都踩了一遍。下面我把最容易复发的六个高频坑整理成表，方便你避雷。
+### 单独验证数据库策略
 
-### 8.1 生产踩过的六个高频坑
+应用查询本身已经包含租户和经办人条件，正常返回不能证明行级策略生效。可在隔离测试库用实际读取角色执行不带业务过滤条件的查询，直接比较返回集合。以下事务假设测试表仅含开头的四条记录。
 
-| 坑位 | 线上现象 | 根本原因 | 修复做法 |
-| :--- | :--- | :--- | :--- |
-| 1. 算法未锁死 | 安全扫描直接标高危 | `jwt.decode` 未传 `algorithms` 白名单 | 固定 `["RS256", "ES256"]` 禁用 `none` |
-| 2. 透传原始大 JWT | 网关偶发返回 HTTP 431 | 前端令牌塞满权限数组超 8 KB | 走 STS 换票生成瘦身子令牌 |
-| 3. 仅拦 `call` 未裁 `list` | 模型反复幻觉重试报错 | 无权工具仍暴露在工具列表中 | `tools/list` 前按 scope 实时过滤 |
-| 4. 误信入参 `tenant_id` | 灰测阶段查到邻租户工单 | 把租户标识交给模型自由填写 | 从验真 Claims 注入并开启 RLS |
-| 5. 日志打印 Authorization | 审计检查发现明文令牌 | 排障时反代日志忘了移除请求头 | 只记 `sub/jti/tool` 绝不落盘 Token |
-| 6. 密钥轮转未刷 JWKS | 凌晨换钥后全站报 401 | 公钥启动时静态写死未动态刷新 | 未知 `kid` 限流主动刷新 JWKS |
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', 'A', true);
+SELECT set_config('app.subject', 'u7', true);
+SELECT tenant_id, ticket_id, title FROM tickets ORDER BY ticket_id;
 
-### 8.2 发布前十二项检查清单
+SELECT set_config('app.tenant_id', 'B', true);
+SELECT tenant_id, ticket_id, title FROM tickets ORDER BY ticket_id;
 
-把下面这张清单放进你的发版评审单里，逐项确认通过后再切生产流量。
+SELECT set_config('app.subject', '', true);
+SELECT count(*) FROM tickets;
+ROLLBACK;
+```
 
-| 分类 | 检查项 | 验收标准 | 验证方式 |
-| :--- | :--- | :--- | :--- |
-| 令牌规范 | 取消共享超级 API Key | 生产零静态高权限密钥 | 扫描配置仓库与环境变量 |
-| 令牌规范 | 启用 Token Exchange | 子令牌独立 `aud` 且 TTL≤300s | 解码抓包核对 Claims |
-| 令牌规范 | 四段式 Scope 命名 | 全量读写分离无含糊权限 | 评审策略 YAML 词表 |
-| 网关校验 | 算法与签名严格验真 | 拒绝 `none`/错签/错 `iss`/`aud` | 跑自动化冒烟脚本 |
-| 网关校验 | `tools/list` 动态裁剪 | 只读令牌看不到写入工具 | 对比不同身份 list 响应 |
-| 网关校验 | 吊销黑名单与限流 | 高危工具支持秒级封禁 | 写入测试 `jti` 验证 401 |
-| 服务端 | `@require_scope` 全覆盖 | 未登记策略工具默认拒绝 | 启动自检单测 |
-| 服务端 | 强类型参数与白名单 | 拒绝路径穿越与多语句 SQL | 红队模糊测试 |
-| 数据层 | 租户注入与 PG RLS | 漏写 WHERE 也不串租户 | 事务内模拟跨租户查询 |
-| 运维底座 | JWKS 平滑轮转 | 双钥并存期间零 401 报错 | 预发演练密钥切换 |
-| 运维底座 | 容器非 root 与日志脱敏 | UID≠0，日志无明文 Token | 检查 Pod 配置与日志样本 |
-| 审计演练 | 完整落盘 allow/deny | 可按 `trace_id` 串起用户与模型 | 抽查一条全链路审计记录 |
+第一次查询应只含 A 的 `T-17` 和 `T-19`，第二次应只含 B 的 `T-17`，最后计数为零。比较结果时要包含租户和标题，仅断言编号存在无法识别两条同名工单之间的混淆。
 
-安全隔离从来不是一次性的大重构，而是把「默认拒绝、最小权限、可追溯、可演练」这四条底线固化到代码、策略和流水线里。哪怕你的项目今天只有三个 MCP 工具，也建议先把 `aud`、`scope` 和审计日志搭起来，越早做代价越低。
+连接复用测试可以把连接池上限设为一，先执行租户 A 的查询，再让事务因测试异常回滚。下一次借出同一连接时，在设置身份之前检查可见行数应为零，随后设置租户 B 的身份并核对标题。
+
+### 从审计事件定位拒绝原因
+
+审计事件分别记录入口认证、工具授权和执行结果。一次允许执行的请求仍可能因工单已经关闭而失败。若只保留单个成功标志，就无法区分权限不足、对象不可见和数据库事务回滚。
+
+认证完成前只能记录服务端生成的跟踪标识、处理阶段和错误类别。未经验证的主体声明不能作为可信账号写入审计记录。认证通过后再补充签发方、主体代号、租户、客户端、工具名和策略版本。
+
+访问日志不保存完整令牌、备注原文或原始请求头。对取值范围很小的工单编号直接做普通摘要仍可能被枚举。需要跨事件关联时，可使用受控的内部代号，并限制映射表的读取权限与保留期限。
+
+若 `T-17` 返回“修改联系人”，首先核对请求所属租户和缓存键，再比较数据库查询所见的事务身份。若 `T-18` 也可见，则重点检查经办人条件与适用的行级策略。不同的错误记录对应不同的授权边界。

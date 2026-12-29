@@ -1,374 +1,392 @@
 # MCP 服务端优雅关闭实战：在途请求与连接排空
 
-> 周五晚八点，我们给 MCP 网关做了一次看似常规的滚动发版，重启进行到第三台实例时监控突然报警。
-> 短短 18 秒内出现了 37 个工具调用超时、14 条 SSE 长连接被重置，还有 6 笔写操作因客户端重试而重复落库。
-> 复盘发现进程收到 SIGTERM 后 1.2 秒就直接退出，本文记录我如何补齐在途请求追踪、连接排空与关停预算。
+`tools/call` 调用创建工单后，数据库已经提交，服务端还没写出响应。此时如果容器退出，客户端只能观察到连接中断。再次提交相同参数，究竟应该返回原工单，还是创建新工单？
 
-## 一、MCP 服务端优雅关闭的现场
+这个问题涉及两个不同的完成条件。连接排空负责给已接收的请求留出返回结果的时间，业务去重负责在结果无法送达时识别重复提交。即使在途计数已经归零，业务去重仍然必要。
 
-我们的 MCP 网关部署在 Kubernetes 上，承载 60 多个内部 Agent 的 `tools/call` 与 `resources/read` 请求，平时 QPS 在 180 左右，晚高峰会冲到 320。
+以下以 Kubernetes 中采用 Streamable HTTP 的 MCP 服务为例。所有时长、容量、标识符和配置取值均为假设示例，不代表实测数据或推荐默认值。协议版本、状态码和接口名称按相应规范使用。
 
-协议层走 Streamable HTTP，部分客户端还会保持一条长生命周期的 SSE 连接，用来接收服务端通知与进度事件。这套链路对启动顺序和关闭顺序都很敏感，任何一步抢跑都会直接影响 Agent 的调用结果。
+## 一、从响应丢失确定排空边界
 
-这套服务上线半年一直很稳，接口 P99 只有 42 毫秒，所以我们最初并没有把「关闭」当成一条需要演练的链路。直到那次发版，所有组件都启用了默认的 30 秒终止宽限期，容器里也没有任何排空逻辑，事故才在毫无预警的情况下爆发。
+### 1.1 区分提交与交付
 
-事后统计，故障窗口只有 18 秒，却波及了 23 个正在执行任务的 Agent 会话。值班同学一开始怀疑是数据库慢查询，翻了半小时日志才发现问题出在 Pod 退出本身，这也暴露出监控里缺少关闭阶段的专门观测项。
+假设工具 `create_ticket` 接收工单标题和业务操作号。应用先校验参数，再插入工单，最后把工单号编码为 JSON-RPC 响应。按这个顺序设置暂停点，可以分别构造提交前取消、提交后断连和完整返回三种情况。
 
-### 1.1 一次发版丢单复盘
+提交前取消需要确认事务已回滚。提交后断连则需要查询原结果。最难判断的是数据库执行提交时连接断开：应用甚至无法确认事务结果，直接把异常转换为“创建失败”会诱发不安全的重试。
 
-20:03:11，集群开始驱逐第一台 Pod，kubelet 摘掉 Endpoints 后 1 秒内就把 SIGTERM 发给了主进程。uvicorn 收到信号后立刻停止事件循环，正在执行的 12 个工具调用连响应头都没来得及写回，直接被内核断开了 TCP 连接。
+响应交给 HTTP 服务器后，数据还可能留在套接字缓冲区或反向代理中。应用层的发送调用返回，只能说明当前接口接受了数据。若业务要求确认最终消费，需要额外的确认机制或可查询的结果记录。
 
-客户端 SDK 的默认超时是 10 秒，看到 `EOF` 就自动重试，其中 `create_ticket` 这类非幂等工具被执行了两次，最终形成 6 条重复工单。更糟的是，三条活跃 SSE 流被同时切断，依赖进度通知的 Agent 误以为任务失联，触发了整批重跑。
+### 1.2 按生命周期登记
 
-### 1.2 三类在途状态盘点
+连接、请求和任务不能混用同一个计数口径。持久连接可以连续承载多个请求，单次请求也可能启动多个工具任务。排空前应先确定每类对象的登记点、完成条件和超时处置。
 
-复盘时我把服务端的在途状态分成三类：第一类是耗时 20 到 800 毫秒的普通 JSON-RPC 请求；第二类是维持数分钟、甚至整场会话都不断开的 SSE 通知流；第三类是耗时 5 到 120 秒的慢工具任务，例如远程检索、批量导出和外部工单系统写入。
-
-这三类状态的生命周期完全不同，不可能靠一个固定 sleep 解决。短请求需要给响应写回留出毫秒级缓冲，SSE 流需要主动通知客户端并优雅收尾，慢工具则需要可取消的子进程和幂等结果落库。
-
-| 在途对象 | 典型耗时 | 直接中断的后果 | 关闭阶段处置方式 |
+| 对象 | 开始登记 | 正常释放条件 | 截止时的处理 |
 |---|---|---|---|
-| 普通 JSON-RPC 请求 | 20~800 毫秒 | 响应丢失、客户端误判失败 | 拒绝新请求并等待写回 |
-| SSE 通知长连接 | 1~30 分钟 | 重连风暴与上下文丢失 | 发送下线提示后有序收尾 |
-| 同步慢工具调用 | 5~60 秒 | 副作用执行一半或重复执行 | 限时等待并配合幂等键 |
-| 异步后台任务 | 1~10 分钟 | 孤儿进程占用连接与配额 | 任务持久化后两级取消 |
+| 普通 HTTP 请求 | 通过应用准入检查 | 响应处理结束 | 记录交付阶段并取消等待 |
+| POST 对应的事件流 | 接收调用并选择流式响应 | 最终响应发出且流结束 | 保留未确认结果的查询入口 |
+| 独立 GET 事件流 | 建立订阅 | 订阅关闭且资源释放 | 停止生产事件并结束流 |
+| 外部工具任务 | 分配执行权 | 已确认终态或完成持久化交接 | 撤销本地执行权并核对远端状态 |
 
-## 二、优雅关闭的状态与信号流
+例如，流式调用可以同时占用一条请求记录和一条流记录。两张登记表分别用于判断业务是否完成、网络资源是否释放，不能把两项相加当作独立调用总量。
 
-我的目标很明确：实例进入关闭流程后，绝不再接受新会话，但必须把已经接收的请求做完；同时让上游网关尽快把流量切走，最后才释放端口和进程句柄。整个过程必须可观测、可配置超时，并且在超时后能够安全兜底。
+还要区分空闲连接与空闲订阅。前者没有待处理的 HTTP 请求，可以由服务器关闭；后者可能正在等待业务事件，即使长时间没有字节传输，仍然占用订阅槽位和消息队列。
 
-为了避免实现变成一堆零散的 `sleep`，我把关闭过程抽象成四个状态：`RUNNING`、`DRAINING`、`FORCED` 和 `EXITED`。状态迁移只允许由信号或排空定时器驱动，禁止业务协程直接修改状态，这样排查问题时日志口径才不会打架。
+## 二、容器终止与流量摘除的时序
 
-状态是单向流转的。只要进入 `DRAINING`，就绝不会再回到 `RUNNING`；即便上游探测请求误触了恢复接口，也会被状态机直接忽略并返回当前状态。这种不可逆设计让我在排障时能百分之百信任日志时间线。
+### 2.1 识别并行控制路径
 
-### 2.1 双信号退出时序图
+按 Kubernetes 的 Pod 终止流程，正常删除且宽限期为正时，节点侧执行已配置的 `preStop`，钩子结束后再请求容器运行时发送停止信号。以下假设容器停止信号为 `SIGTERM`，入口进程能够正确接收或转发信号。
 
-我把实际的关停顺序画成了时序图。关键点是就绪探针先失败、preStop 等待 5 秒让 Endpoints 传播完成，然后主进程才真正停止接收新流量并检查在途计数。
+控制面同时更新 EndpointSlice 中的端点条件。终止中的端点通常会标记为非就绪，但端点对象未必立即消失。网关何时应用变更取决于监听、配置更新和连接复用策略，不能从信号到达时间推断。
 
 ```mermaid
 sequenceDiagram
-    participant K as K8s 控制器
-    participant P as MCP Pod
-    participant E as 网关与就绪探针
-    participant C as MCP 客户端
-    participant W as 工具子进程
-    K->>P: 发送 SIGTERM(进入 45s 宽限期)
-    P->>E: /readyz 返回 503 标记 draining
-    K->>P: 执行 preStop sleep 5
-    E-->>C: 从上游摘除实例(延迟 1~3s)
-    P->>P: 停止接受新会话与 tools/call
-    P->>C: 已建 SSE 发送 draining 日志并保活
-    C-->>P: 在途请求陆续返回最终结果
-    P->>W: 慢工具发送取消并回收进程组
-    P->>C: 关闭空闲流并注销会话
-    P->>K: 排空完成 以 0 退出
+    participant K as 节点代理
+    participant A as 服务进程
+    participant E as 端点控制器
+    participant G as 网关
+    par 节点终止路径
+        K->>A: preStop 请求关闭准入
+        A-->>K: 状态已切换
+        K->>A: 钩子结束后发送 TERM
+    and 路由更新路径
+        E-->>G: 发布端点条件变化
+        G->>G: 更新可选后端
+    end
+    Note over A,G: 两条路径没有固定完成顺序
 ```
 
-### 2.2 排空状态机约束
+图中两条路径的起点都与删除操作有关，但应用不需要等待网关确认才能开始排空。钩子只负责触发状态转换并返回。若钩子调用失败，信号处理路径仍需独立完成同一次转换。
 
-我在信号处理器里实现了「双信号语义」：第一次收到 SIGTERM 时把关闭起点写入单调时钟并触发 `drain_event`，开始正常排空；如果排空过程中再收到一次 SIGTERM，说明运维或编排器要求立刻终止，此时跳过剩余等待直接进入强退流程。
+### 2.2 明确拒绝新工作的时点
 
-状态切换用单个事件循环内的原子变量保护，避免多线程信号回调产生竞争。另外我刻意用 `time.monotonic()` 计算剩余预算，防止容器时钟被 NTP 校正时出现负值或超长等待。
+一种策略是先等待路由传播，再关闭准入。传播期间仍正常处理请求，能减少主动拒绝，但最后接收的慢调用只剩较短时间。另一种策略是立即关闭准入，允许迟到请求在监听端口仍开放时收到明确拒绝。
 
-```python
-# mcp_shutdown.py
-import asyncio, signal, time
+下文采用立即关闭准入的策略。应用进入 `DRAINING` 后，普通业务入口不再启动新调用，就绪检查返回 HTTP 503。存活检查仍按进程能否处理探测来判断，不把计划内排空解释为进程故障。
 
-class DrainController:
-    def __init__(self, tracker):
-        self.tracker = tracker
-        self.started_at = 0.0
-        self.force = False
-        self.event = asyncio.Event()
+关闭准入和关闭监听是不同动作。服务器停止监听后，新连接可能在进入应用前失败；原有连接上的后续请求也可能被服务器拒绝。因此验收条件应约束新增业务执行次数，而不能要求每次迟到请求都收到相同状态码。
 
-    def on_signal(self):
-        if self.started_at == 0.0:
-            self.started_at = time.monotonic()
-            self.event.set()
-        else:
-            self.force = True
-            self.event.set()
+### 2.3 配置可失败的终止钩子
 
-async def wait_drain(ctrl, budget=25.0):
-    await ctrl.event.wait()
-    remain = budget - (time.monotonic() - ctrl.started_at)
-    if not ctrl.force and remain > 0:
-        await ctrl.tracker.wait_all(timeout=remain)
-    return not ctrl.tracker.has_active()
-```
-
-## 三、流量摘除与就绪探针联动
-
-很多团队以为「收到 SIGTERM 就等于流量已经停了」，这是最危险的误解。Kubernetes 删除 Pod 时会同步更新删除时间戳、异步从 Endpoints 摘除，并触发 preStop，而 kube-proxy 与 Ingress 刷新转发表通常需要 1 到 3 秒。
-
-在这段窗口里，甚至还有新建立的 TCP 连接被转发进来。如果服务进程此时已经关掉监听端口，客户端拿到的不是结构化的 JSON-RPC 错误，而是难以重试的底层连接重置，排障成本会成倍增加。
-
-如果 Pod 在端点还没完全摘干净时就拒收新连接，原本正在转发途中的请求会直接吃 503 或连接重置。我的做法是把就绪探针响应、preStop 休眠与主进程信号处理串联起来，给足传播延迟，同时严格核算宽限期总账。
-
-### 3.1 摘流与关停的窗口差
-
-这里有一个极易踩中的账本错误：`terminationGracePeriodSeconds` 的倒计时从删除时间戳开始算，preStop 的执行时间包含在这笔预算里。之前我们设了 30 秒宽限期，加上 5 秒 preStop 后，主进程实际只剩 25 秒可以排空。
-
-我把宽限期调整为 45 秒，并在 preStop 中主动调用内部 `/admin/drain` 接口，让进程与摘流并行推进，而不是等 5 秒后才开始。这样既覆盖了 3 秒的 Endpoints 传播窗口，又给 25 秒排空和 12 秒清理留出了余量。
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-POD="$1"
-NS="${2:-prod}"
-kubectl -n "$NS" exec "$POD" -- curl -s -X POST localhost:8080/admin/drain
-for i in $(seq 1 30); do
-  remain=$(kubectl -n "$NS" exec "$POD" -- \
-    curl -s localhost:8080/drainz | python3 -c \
-    'import sys,json; print(json.load(sys.stdin)["inflight"])')
-  echo "t=${i}s inflight=${remain}"
-  [[ "$remain" == "0" ]] && break
-  sleep 1
-done
-kubectl -n "$NS" delete pod "$POD" --wait=false
-```
-
-### 3.2 就绪探针参数如何配
-
-就绪探针必须和生产负载分离，不能和存活探针共用同一个 `/healthz`。我新增的 `/readyz` 只要检测到 `draining` 标记立即返回 503，而存活探针继续返回 200，防止 kubelet 在排空期间误以为进程卡死而提前重启。
-
-探针参数我压到了 `periodSeconds: 2`、`failureThreshold: 2`、`timeoutSeconds: 1`，最坏 4 秒内流量入口就会感知异常。preStop 保留 5 秒休眠，确保老连接自然结束，同时把 `terminationGracePeriodSeconds` 抬到 45 秒。
-
-需要提醒的是，探针周期不是越短越好。我们最早试过 1 秒一次探测，在 60 台实例同时发版时，探针请求把控制面打出了明显毛刺，最终定在 2 秒并配合 2 次失败阈值，在及时性与集群压力之间取得了平衡。
+下面是 Pod 的 `spec` 片段。假设镜像提供 Python、业务端口和仅绑定回环地址的管理端口。管理接口收到 POST 后同步设置排空标志并返回成功，不等待在途调用全部结束。
 
 ```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: mcp-gateway
 spec:
-  replicas: 4
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
-      maxSurge: 0
-  template:
-    spec:
-      terminationGracePeriodSeconds: 45
-      containers:
-        - name: mcp
-          image: registry.local/mcp-gateway:1.8.2
-          ports:
-            - containerPort: 8080
-          readinessProbe:
-            httpGet: { path: /readyz, port: 8080 }
-            periodSeconds: 2
-            failureThreshold: 2
-            timeoutSeconds: 1
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sh", "-c", "sleep 5"]
+  terminationGracePeriodSeconds: 45
+  containers:
+    - name: mcp
+      image: registry.example.org/mcp:demo
+      readinessProbe:
+        httpGet: {path: /readyz, port: 8080}
+        periodSeconds: 2
+        failureThreshold: 1
+      livenessProbe:
+        httpGet: {path: /livez, port: 8080}
+      lifecycle:
+        preStop:
+          exec:
+            command:
+              - python
+              - -c
+              - |
+                from urllib.request import Request, urlopen
+                req = Request('http://127.0.0.1:9090/drain', method='POST')
+                with urlopen(req, timeout=2) as response:
+                    print(response.status)
 ```
 
-## 四、在途请求追踪与截止时间
+回环地址限制了跨 Pod 访问，但同一 Pod 内的容器共享网络命名空间。存在不可信侧车时，管理入口还需认证或改用受文件权限保护的本地套接字。业务网关不应转发管理路径。
 
-关闭流程之所以简化，靠的是把所有异步入口统一登记到 `InflightTracker`。无论请求来自普通 JSON-RPC、流式进度，还是内部异步工具，进入业务逻辑前先拿到一个令牌，退出时通过 `async with` 自动归还，排空阶段只需要等待计数器归零。
+示例中的网络超时不能约束解释器启动、调度或整个钩子的运行时间。钩子耗时应从节点侧单独记录。探针周期也只是采样配置，不能当作端点传播延迟的上界。
 
-我特别关注「已进入 TCP 缓冲区但尚未进入 ASGI 应用」的请求。因此摘流后我保留 500 毫秒的接收窗口，把这一批已建立连接的请求正常收下并返回明确错误，而不是直接关监听套接字制造连接重置。
+## 三、用单调时钟分配终止预算
 
-对于新会话握手 `initialize`，网关会直接返回 HTTP 503 并附带 `Retry-After: 5`，引导客户端下一秒换一台健康实例重连。相比让连接挂起等待，这种快速失败反而让客户端恢复时间缩短了将近一半。
+### 3.1 统一各阶段的计时起点
 
-### 4.1 请求上下文登记表
+`terminationGracePeriodSeconds` 覆盖钩子执行时间。若收到停止信号后再启动一整段同等长度的定时器，应用预计退出的时间就可能晚于编排器的强制终止时间。
 
-每个请求进入网关时会生成唯一 `req_id`，记录接收时间、工具名和预算截止时间。计划中的状态接口 `/drainz` 会实时暴露当前在途数量、最老请求耗时以及被中止总数，方便发布脚本与监控面板做自动判断。
+假设总宽限期为 45 秒，给钩子及信号传递预留 5 秒，业务等待最多 25 秒，取消回收最多 3 秒，资源清理最多 2 秒。按完全串行计算，计划开销为 35 秒，余量为 10 秒。
 
-下面是一个真实的排空状态快照示例，发布脚本在滚动重启时会每秒轮询这个接口，并把它写入审计表。
+| 假设阶段 | 预算 | 起点与结束条件 |
+|---|---:|---|
+| 钩子及信号传递 | 5 秒 | 节点开始终止至进程收到信号 |
+| 正常排空 | 25 秒 | 首次关闭准入至业务完成或软截止 |
+| 取消与回收 | 3 秒 | 发出取消至执行单元退出或回收截止 |
+| 资源清理 | 2 秒 | 停止使用共享资源至清理结束 |
+| 安全余量 | 10 秒 | 吸收调度、传输层关闭等未建模开销 |
 
-```json
-{
-  "state": "draining",
-  "started_at": "2026-12-18T20:03:11.482Z",
-  "inflight_requests": 14,
-  "inflight_sse_streams": 3,
-  "inflight_tool_jobs": 2,
-  "oldest_request_ms": 18420,
-  "accepted_since_drain": 0,
-  "force_after_ms": 25000,
-  "aborted_total": 0
-}
+若管理接口已触发排空，钩子后半段与业务等待会重叠。重复收到信号时沿用首次记录的截止时间，避免重复分配预算。若钩子意外超时，预留量可能不足，应用计时器不能延长容器寿命。
+
+### 3.2 逐层收紧调用期限
+
+进程内部用事件循环的单调时钟记录截止时间。请求原有期限和排空期限取较早值，再减去结果编码与发送预留时间，得到工具可用的剩余时长。结果非正时不再发起新的下游操作。
+
+```python
+def tool_budget(now, request_end, drain_end=None, reserve=0.5):
+    end = request_end if drain_end is None else min(request_end, drain_end)
+    return max(0.0, end - now - reserve)
+
+assert tool_budget(10, 30, 15) == 4.5
+assert tool_budget(10, 12, 15) == 1.5
+assert tool_budget(15, 30, 15) == 0.0
 ```
 
-### 4.2 截止时间传递细节
+示例中的时刻均为同一时钟上的假设秒数。跨进程传输时不能直接比较两台主机的单调时钟读数。可在发起远程调用前计算剩余时长，并在调用端继续执行本地超时控制。
 
-MCP 客户端在 `params._meta` 里偶尔会带上自定义超时，我们会把它和剩余排空预算取最小值，防止某个工具请求为了等满 90 秒把 Pod 拖进 SIGKILL。如果请求进入时距离硬截止只剩 4 秒，而工具本身至少要跑 12 秒，系统会在入口处直接拒绝并返回 `-32002` 与明确的剩余时间。
+已经阻塞在网络读取上的协程不会因变量改变而重新计算超时。排空控制器还需要在软截止时唤醒等待者或取消任务。连接池获取、请求发送、响应读取和重试退避也应共享同一剩余预算。
 
-这个提前拦截机制上线后效果非常直接：以前排空最后几秒总会残留一两条注定完不成的长请求，把整个实例拖到强杀；现在入口直接把预算不足的调用引导到其他实例，实际排空时间中位数只有 3.4 秒。
+例如首次读取耗尽了大部分期限，第二次尝试前必须重新计算余额。仅为每次读取配置相同超时，会让持续返回少量数据的下游长期占用连接，超出整个调用的允许时长。
 
-追踪器本身非常轻量，只维护一个字典和一个可等待事件，并且保证每次 `finally` 都释放令牌。对于仍需运行完的长请求，排空等待使用 `asyncio.wait_for` 控制上限，避免永久挂起。
+## 四、让准入检查与请求登记保持一致
+
+### 4.1 消除检查与登记间隙
+
+如果请求先读取运行状态，再异步获取连接，最后登记在途计数，排空协程可能在获取连接期间看到空表并关闭资源。解决办法是先完成准入和登记，再执行任何可能挂起的操作。
+
+以下 Python 示例按顺序拼接即可运行，使用单进程、单事件循环模型。局部令牌与 JSON-RPC 的请求编号分离，避免不同会话使用相同编号时覆盖登记记录。
 
 ```python
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
 
-class InflightTracker:
-    def __init__(self):
-        self._active = {}
-        self._idle = asyncio.Event()
-        self._idle.set()
+active = {}
+idle = asyncio.Event()
+idle.set()
+closing = asyncio.Event()
 
-    @asynccontextmanager
-    async def track(self, req_id: str, deadline_ms: int):
-        self._active[req_id] = deadline_ms
-        self._idle.clear()
-        try:
-            yield deadline_ms
-        finally:
-            self._active.pop(req_id, None)
-            if not self._active:
-                self._idle.set()
+class Draining(Exception):
+    pass
 
-    async def wait_all(self, timeout: float) -> bool:
-        try:
-            await asyncio.wait_for(self._idle.wait(), timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
+@contextmanager
+def admit():
+    if closing.is_set():
+        raise Draining
+    key = object()
+    active[key] = asyncio.current_task()
+    idle.clear()
+    try:
+        yield
+    finally:
+        del active[key]
+        if not active:
+            idle.set()
 ```
 
-## 五、长连接排空与工具调用处理
+同步上下文管理器可以包住包含 `await` 的处理函数。进入临界区时没有让出事件循环的操作，因而同一循环调度的关闭回调只可能发生在登记之前或之后。退出时的同步清理不依赖额外的网络请求。
 
-普通短 RPC 只需要等响应写回即可，真正棘手的是 SSE 长连接和外部工具调用。我们的 Agent 客户端会在一条 SSE 上维持多轮进度通知，如果服务端直接关闭连接，SDK 往往会把它归类为网络抖动并重连到另一台实例，上下文却已经丢失。
+外部线程不能直接修改这组对象。线程回调可通过 `loop.call_soon_threadsafe` 把状态转换交给所属循环。多工作进程部署则需要向全部进程广播关闭指令，并分别收集完成状态。
 
-因此我的原则是「先告知、后收尾、再关闭」：进入排空后，服务端先通过已有的 SSE 流发送一条 `notifications/message` 说明实例即将下线，不再接受新请求，但允许当前正在处理的批次把最终事件推完。
+### 4.2 将等待限制在绝对期限内
 
-为了让客户端能区分「计划内下线」和「意外断网」，我们在通知正文里带上了标准字段 `reason=draining` 与重连建议延迟。客户端收到后不再把当前任务标记为失败，而是平滑挂到新实例继续拉取结果，Agent 侧几乎无感。
+下段代码把首次排空时刻转换为绝对期限。控制协程独立于业务任务运行，软截止后只取消仍在登记表中的任务。假设每个请求由专用任务处理，任务不会混用管理接口或控制协程。
 
-### 5.1 流式长连接关闭策略
+```python
+deadline = None
 
-我把流式连接分成活跃流和空闲流。空闲超过 60 秒且没有在途请求的流，在排空开始 2 秒内主动关闭；仍有关联请求的流继续保活，心跳间隔从 15 秒临时缩短到 5 秒，减少中间代理因空闲超时切断连接的概率。
+def begin(seconds):
+    global deadline
+    if not closing.is_set():
+        deadline = asyncio.get_running_loop().time() + seconds
+        closing.set()
 
-网关层的 `proxy_read_timeout` 也同步检查过，之前只有 30 秒，而我们的排空软窗口是 25 秒，缓冲余量不够。调整到 60 秒后，即使最后一条响应在排空第 24 秒才写出，也不会被 Ingress 提前断开。
+async def drain(seconds, cleanup):
+    begin(seconds)
+    clock = asyncio.get_running_loop().time
+    if active:
+        try:
+            await asyncio.wait_for(idle.wait(), max(0, deadline - clock()))
+        except asyncio.TimeoutError:
+            pass
+    pending = set(active.values())
+    if not pending:
+        return set()
+    for task in pending:
+        task.cancel()
+    _, left = await asyncio.wait(pending, timeout=max(0, deadline + cleanup - clock()))
+    return left
+```
 
-另外，Server-Sent Events 的响应头里必须带上 `X-Accel-Buffering: no`，否则部分 Nginx 版本会先缓存响应体再批量下发。我们在一次预发演练中看到进度事件延迟了 9 秒才到达，最后定位就是这个缓冲开关没关，客户端的保活机制差点提前超时。
+`asyncio.wait` 返回未结束任务集合，便于区分已发送取消与已完成回收。返回空集合只描述登记范围内的任务，不代表远程写入已经撤销。任务异常还需由创建任务的上层组件收集。
 
-### 5.2 慢工具调用的兜底
+如果任务捕获取消异常后继续执行，等待结束时集合可能仍非空。此时不能关闭仍在使用的共享连接池并报告正常退出。应记录残留任务、停止后续调度，并由外层进程管理器执行最终期限策略。
 
-慢工具通常以子进程或外部 HTTP 调用运行。父进程退出前必须先把取消信号透传下去：能协作取消的先置取消标志，再向整个进程组发送 SIGTERM，3 秒后仍未退出就升级为 SIGKILL，防止子进程变成孤儿继续占用数据库连接或外部配额。
+### 4.3 用事件控制测试顺序
 
-下面是一次真实排空的日志片段。第 12 秒最后一条普通请求完成，第 25 秒触发软截止，唯一未完成的慢检索被中止，但它的任务状态已经提前写入任务表，客户端重试时可以直接取回原结果。
+测试不依赖固定休眠。先让旧请求登记并停在事件上，再触发排空和迟到请求，最后分别模拟允许旧请求返回与立即到达截止时间。每种分支使用新的解释器进程，避免复用已关闭的状态。
+
+```python
+async def check(expire):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def request():
+        with admit():
+            entered.set()
+            await release.wait()
+
+    old = asyncio.create_task(request())
+    await entered.wait()
+    begin(0 if expire else 25)
+    first = deadline
+    begin(90)
+    assert deadline == first
+    try:
+        with admit():
+            raise AssertionError('late admission')
+    except Draining:
+        pass
+    if not expire:
+        release.set()
+    left = await drain(25, 3)
+    await asyncio.gather(old, return_exceptions=True)
+    assert not left and not active and idle.is_set()
+    assert old.cancelled() == expire
+
+asyncio.run(check(False))
+```
+
+首次运行保留 `check(False)`，再次运行改为 `check(True)`。前者要求旧请求正常退出，后者要求旧请求被取消。两条路径都要求迟到请求无法进入业务区，重复触发也不能推迟原截止时间。
+
+接入 ASGI 时，登记范围应覆盖整个下游应用调用，而非只包住返回响应对象的函数。流式响应通常在函数返回后才开始迭代，此时过早释放令牌会导致排空逻辑漏掉尚未写出的内容。
+
+## 五、按事件流用途安排连接收尾
+
+### 5.1 区分调用流与订阅流
+
+按 MCP 2025-06-18 版 Streamable HTTP 传输规范，携带请求的 POST 可以得到单个 JSON 响应，也可以得到 SSE 流。后者可能先传递通知，再传递对应的 JSON-RPC 响应。收到进度事件不能视为调用完成。
+
+独立 GET 建立的 SSE 流主要用于服务端主动发送消息。若服务端不提供此类流，可以按规范返回 HTTP 405。实现支持断线恢复时，恢复请求还可能继续传输先前中断的消息，不能只按 HTTP 方法判断流的用途。
+
+假设工具调用的请求编号为 17，进度令牌为 `export-a`，客户端已在请求元数据中提供该令牌。下面展示同一 POST 响应流上的两个事件，事件之间以及最后一个事件之后均保留空行。
 
 ```text
-20:03:11.482 WARN  drain signal received pod=mcp-gw-7c9d inflight=19
-20:03:11.491 INFO  reject new session count=4 code=503 retry_after=5
-20:03:16.502 INFO  endpoint removed, sse_open=3 rpc_active=11
-20:03:24.118 INFO  tools/call slow-search req=9f2a elapsed=21.4s finished
-20:03:36.490 WARN  drain deadline 25s reached, aborting=1 req=3d7b
-20:03:36.512 INFO  cancel child pgid=4821 sig=TERM exit=143
-20:03:39.511 INFO  child exited after 3.0s, close sse=3
-20:03:40.027 INFO  drain complete finished=18 aborted=1 force=false
+id: export-a-41
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"export-a","progress":1,"total":2}}
+
+id: export-a-42
+data: {"jsonrpc":"2.0","id":17,"result":{"content":[{"type":"text","text":"export ready"}]}}
+
 ```
 
-## 六、排空超时与强制终止决策
+第一条事件的 `progressToken` 用于关联进度，第二条消息的 JSON-RPC `id` 用于匹配请求。行首的 SSE `id` 则是传输层恢复游标。即使三个标识符都来自同一任务，也不能相互替代。
 
-排空不是无限等待。线上最怕两件事：一是排空窗口设得太短，慢工具刚刚跑到一半就被杀掉；二是设得太长，整个发布卡住甚至超过服务等级目标。我的经验是把超时拆成明确的预算表，每一项都能单独观测。
+### 5.2 验证断线恢复条件
 
-在 60 多个工具里，85% 在 1 秒内结束，13% 在 10 秒内结束，剩下不到 2% 的慢任务需要 20 秒以上。根据这个分布，我把软排空时间定为 25 秒，同时把超过 30 秒的工具全部改造成异步任务模式，不让它们阻塞 HTTP 连接。
+假设客户端完整处理第一条事件后断开，可以在支持恢复的服务端尝试带 `Last-Event-ID: export-a-41` 发起 GET。服务端需要根据游标定位原始流，并校验当前认证范围与会话归属，不能把无关流的消息混入重放结果。
 
-这项改造带来的收益不只是关闭变稳了，正常运行时的资源利用率也更高。慢工具从占着连接干等，变成提交任务后立即返回任务号，再通过 SSE 或轮询取结果，单实例能承载的长任务数量从 30 个提升到了 200 个。
+跨实例恢复还需要可访问的事件记录、唯一事件标识以及足够的保留期。若事件只保存在退出进程的内存中，重新连通不代表历史事件可用。游标过期时，应通过业务查询确认结果，避免直接重做写操作。
 
-### 6.1 分级超时预算拆解
+对于使用 `Mcp-Session-Id` 的有状态服务，携带过期会话标识的请求收到 HTTP 404 时，客户端需要发起新的初始化流程。重新初始化能建立协议上下文，却不能证明旧会话中的任务已经停止。
 
-预算设计必须满足一个硬等式：`terminationGracePeriodSeconds` 大于 preStop 与排空阶段的累加和。我的具体拆分是 5 秒 preStop 摘流、25 秒在途软排空、3 秒子进程强杀、2 秒连接关闭与日志落盘，总计 35 秒，最终宽限期给到 45 秒留 10 秒安全垫。
+### 5.3 处理慢消费者与代理缓冲
 
-| 阶段 | 配置参数 | 耗时预算 | 超时动作 | 观测指标 |
-|---|---|---|---|---|
-| 流量摘除等待 | preStop sleep | 5 秒 | 允许已建连接走完 | 503 拒绝数 |
-| 就绪探针探测 | readiness 2×2s | 4 秒 | 从上游移除实例 | /readyz 状态 |
-| 在途请求排空 | drain budget | 25 秒 | 停止等待并标记中止 | inflight 计数 |
-| 慢工具子进程回收 | 两级取消 | 3 秒 | 升级 SIGKILL 进程组 | 孤儿进程数 |
-| 连接关闭与清理 | 内核与日志 | 2 秒 | 强制关闭套接字 | drain 总耗时 |
-| 编排器硬宽限 | TGPS 45 秒 | 45 秒 | SIGKILL 强杀容器 | force_kill 标记 |
+排空期间，独立订阅可先停止生产新事件，再在预算内发送队列中允许交付的内容。承担最终响应的流应保留到结果写出或截止。若协议实现依赖客户端回复服务端请求，仍需保留相应回复通道。
 
-### 6.2 强制终止日志留痕
+禁止新调用不能简单实现为拒绝全部 POST。已登记调用可能还在等待采样响应或取消通知。应在完成认证、会话校验和消息分类后，放行能够关联到现有工作的必要消息，同时限制消息大小与处理时长。
 
-每次关闭我要求记录一条审计记录，包括 Pod 名、开始时间、完成数、中止数、最大排空耗时以及是否触发强杀。只靠日志检索很难做趋势分析，所以我落了一张 PostgreSQL 审计表，按周排查哪些实例仍在触发强退。
+Nginx 的 `proxy_read_timeout` 约束相邻上游读取之间的间隔，并非整个调用的总时长。`X-Accel-Buffering: no` 能否关闭缓冲取决于代理配置。验证时需要同时记录应用写出时间和客户端解析出完整事件的时间。
 
-审计表里我还额外记录了工具维度的 Top 耗时排行，这样每次发版后就能迅速发现哪个工具在拖慢排空。第一个月跑下来，正是这个排行帮我们找出了一个偶尔卡住 40 秒的外部检索工具，随后给它补了独立超时和降级分支。
+对慢消费者可设置有界队列，并在业务允许时合并过时的进度快照。最终结果不能沿用丢弃进度的策略。若响应头已发出，无法再把 HTTP 状态改为 503，只能按当前流协议收尾或记录交付未确认。
 
-```sql
--- 近 7 天关闭排空审计
-SELECT
-  pod_name,
-  date_trunc('hour', started_at) AS hour,
-  count(*) AS shutdown_cnt,
-  sum(finished_cnt) AS finished_req,
-  sum(aborted_cnt) AS aborted_req,
-  max(drain_ms) AS max_drain_ms,
-  bool_or(force_killed) AS had_force_kill
-FROM mcp_shutdown_audit
-WHERE started_at >= now() - interval '7 days'
-GROUP BY 1, 2
-HAVING sum(aborted_cnt) > 0 OR bool_or(force_killed)
-ORDER BY hour DESC;
+## 六、让工具副作用在断连后可核对
+
+### 6.1 为创建操作定义唯一性
+
+工单标题相同并不意味着业务意图相同。调用方应在首次提交前生成稳定的操作号，并在同一次业务重试中复用。新的创建意图使用新的操作号，即使标题和内容完全相同也允许独立创建。
+
+下面使用 SQLite 内存库模拟本地工单表。示例仅处理创建工单一种操作，以租户和操作号组成唯一约束，保存原始标题供冲突检查。真实租户范围应从已验证的身份上下文取得。
+
+```python
+import sqlite3
+
+db = sqlite3.connect(':memory:')
+db.execute('CREATE TABLE ticket (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, op TEXT NOT NULL, title TEXT NOT NULL, UNIQUE(tenant, op))')
+
+def create(tenant, op, title):
+    with db:
+        db.execute('INSERT INTO ticket(tenant,op,title) VALUES (?,?,?) '
+                   'ON CONFLICT(tenant,op) DO NOTHING', (tenant, op, title))
+        row = db.execute('SELECT id,title FROM ticket WHERE tenant=? AND op=?',
+                         (tenant, op)).fetchone()
+        if row[1] != title:
+            raise ValueError('operation payload mismatch')
+        return row[0]
 ```
 
-## 七、六个高频坑与避坑实操要点
+事务上下文在函数真正返回前提交。丢弃首次返回值可以模拟提交成功但调用方没有收到结果。随后保持操作号不变，分别使用相同标题和不同标题重试，检查数据库记录与错误类型。
 
-改造过程中我和团队踩过不少坑，其中六个最容易反复出现。它们表面上各不相同，本质都是把信号、探针、网络传播和业务生命周期拆开看导致的。我整理成对照表，每次代码评审时逐条核对。
-
-### 7.1 六类故障根因对照
-
-| 高频坑 | 典型现象 | 根因定位 | 修复动作 | 验证方式 |
-|---|---|---|---|---|
-| 未配置 preStop 摘流 | 重启瞬间出现零星 503 | 端点摘除存在 1~3 秒传播延迟 | 增加 preStop 休眠或主动摘流 | 压测中统计 5xx |
-| 宽限期未扣除 preStop | 排空被 SIGKILL 腰斩 | TGPS 倒计时包含 preStop | 宽限期 = 摘流 + 排空 + 缓冲 | 核对节点重启日志 |
-| 直接切断 SSE 长连接 | 客户端重连风暴 | SDK 将断开视为网络故障 | 先发 draining 通知再收尾 | 观察重连次数曲线 |
-| 子进程未进进程组 | 工具仍在写库或占端口 | 只杀父进程留下孤儿 | 独立进程组两级取消 | 关闭后排查残留 PID |
-| 探针共用同一路径 | 排空期间被误重启 | draining 导致存活探针失败 | 就绪与存活接口彻底分离 | 模拟排空看探针返回 |
-| 缺少幂等键与结果缓存 | 重试造成重复工单 | 客户端超时重试非幂等调用 | 写操作带幂等键并落任务表 | 注入断连测重复率 |
-
-这六类问题里，前两类属于编排与网络层，后四类属于应用协议层。上线初期我先只改编排层，结果 5xx 确实归零，但 SSE 重连和重复写依然存在，直到补上应用层的通知、进程组回收与幂等键才真正闭环。
-
-还有一个隐蔽的坑没有放进表里：日志异步刷新。我们曾遇到排空已经完成，但缓冲区里的最后一批审计日志还没来得及落盘，进程就退出了。后来在退出前统一调用一次带 800 毫秒上限的 `flush`，并用信号量保护，才算把这处尾巴收拾干净。
-
-### 7.2 进程收尾与容器封装
-
-容器入口同样不能省事。Python 直接作为 PID 1 运行时，对子进程回收和信号转发的处理容易遗漏，所以我在镜像里引入了 `tini`，显式声明 `STOPSIGNAL SIGTERM`，并把排空秒数做成环境变量，便于灰度环境先设短一点验证链路。
-
-同时我把工作目录和日志全部走标准输出，避免容器被强杀时留下半截文件。如果确实需要写本地临时文件，也统一放在独立临时目录并在退出阶段清理，防止频繁重建的 Pod 在宿主机上堆积垃圾文件。
-
-```dockerfile
-FROM python:3.12-slim
-WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
-    && rm -rf /var/lib/apt/lists/*
-COPY . /app
-RUN pip install --no-cache-dir -r requirements.txt
-ENV PYTHONUNBUFFERED=1 MCP_DRAIN_SECONDS=25
-EXPOSE 8080
-STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "-m", "mcp_server.main", "--port", "8080"]
+```python
+create('lab', 'op-a', 'export')
+original = db.execute('SELECT id FROM ticket').fetchone()[0]
+assert create('lab', 'op-a', 'export') == original
+try:
+    create('lab', 'op-a', 'import')
+except ValueError:
+    pass
+else:
+    raise AssertionError('conflicting payload accepted')
+assert db.execute('SELECT count(*) FROM ticket').fetchone()[0] == 1
+assert create('lab', 'op-b', 'export') != original
+db.close()
 ```
 
-## 八、上线前检查清单与落地建议
+内存库只用于验证唯一约束和重试语义，不能承担跨进程恢复。部署时需要持久存储，并确保所有可能接收重试的实例都能访问同一份权威记录。若工单允许物理删除，去重记录还需独立保留到重试窗口结束。
 
-优雅关闭不是写完信号处理就结束，而是一套需要演练的发布能力。我们在预发环境专门准备了一个压测脚本，用 20 并发持续发送混合短请求、SSE 订阅和慢工具，同时循环重启实例，直到指标稳定再进入生产灰度。
+### 6.2 核对远程提交的不确定状态
 
-### 8.1 上线前核验项目清单
+如果工具调用外部工单系统，本地事务无法同时约束远程创建和本地状态更新。可以先持久化待提交意图，再由执行器携带稳定操作号调用远端。远端确认成功后，保存外部工单号并标记完成。
 
-| 检查项 | 合格标准 | 验证方法 |
+在远端提交与本地确认之间中断时，恢复执行器先按操作号查询。远端支持幂等创建时，可按约定复用原键重试；若远端既不支持查询也不提供去重能力，应保留待核对状态，不能承诺只执行一次。
+
+执行租约过期也不能证明原执行器已停止。若旧执行器恢复并迟到写回，可使用带版本条件的更新拒绝过期结果。该条件只能保护本地状态，远端副作用仍需远端幂等或等效约束。
+
+### 6.3 限制取消的作用范围
+
+`Task.cancel()` 在协程下一次可取消的挂起点注入取消异常。同步阻塞调用可能阻塞整个事件循环，线程池中的函数也不会因为等待协程取消而自动停止。工具应提供独立超时或协作式停止机制。
+
+在 POSIX 环境中，独立工具进程可以通过 `start_new_session=True` 建立隔离的进程组。取消时向确认归属的进程组发送 `SIGTERM`，超过回收期限再考虑 `SIGKILL`，并等待直接子进程退出以回收状态。
+
+已经脱离进程组的后代不会收到原组信号。直接子进程退出也不能证明全部后代已退出。对会派生后台进程的工具，应结合容器资源边界检查残留执行单元，并在独立存储中核对任务状态。
+
+## 七、用分层演练验证关停结果
+
+### 7.1 对齐框架与应用生命周期
+
+使用 Uvicorn 等 ASGI 服务器时，先核对目标版本的信号处理、连接关闭、任务等待和生命周期回调顺序。服务器可能在执行应用关闭回调前就开始等待现有请求，因此仅在最终回调中设置排空事件可能过晚。
+
+若长流循环依赖排空事件才会退出，而服务器又等待长流结束才触发应用关闭回调，就会形成循环等待。可由终止钩子提前设置事件，并为钩子失效路径配置服务器级等待上限。
+
+信号处理应有明确的所有者。框架管理信号时，不宜直接替换框架处理器。若使用独立启动器协调退出，需要验证信号转发、应用准入切换和服务器停止监听均能发生，并把框架额外等待计入总预算。
+
+### 7.2 按暂停点注入故障
+
+在隔离环境中为工具执行、事务提交和流写出设置可控事件。每次只改变一个暂停点，等待对应状态可观察后再触发关闭。测试端独立保存请求编号、业务操作号与最后收到的事件游标。
+
+| 注入条件 | 操作顺序 | 可检验的结果 |
 |---|---|---|
-| 信号处理 | 首次 TERM 排空、二次 TERM 强退 | 手动 kill -TERM 观察状态 |
-| 就绪探针 | draining 后 4 秒内返回 503 | 模拟排空并轮询 /readyz |
-| 摘流窗口 | preStop 覆盖端点传播延迟 | 发布时抓包与查 Ingress 日志 |
-| 宽限期核算 | TGPS 大于各阶段预算之和 | 对照预算表逐项加总 |
-| 在途追踪 | 所有入口统一登记与释放 | 压测后确认计数归零 |
-| 长流关闭 | 有通知、无异常重置 | 客户端记录断开原因码 |
-| 慢工具回收 | 关闭后无孤儿进程残留 | 检查进程树与外部连接 |
-| 审计落库 | 每次关闭均有完整字段 | 抽查 20 条审计记录 |
+| 新旧请求竞争 | 暂停已登记请求，关闭准入，再提交新调用 | 旧请求可结束，新调用没有执行记录 |
+| 提交后响应丢失 | 提交工单，丢弃响应，复用操作号 | 原工单号可查询，记录数不增加 |
+| 消费端停止读取 | 暂停读取事件流，再触发关闭 | 队列有界，截止后记录交付状态 |
+| 钩子不可用 | 令管理调用失败，再走停止信号路径 | 服务器仍能停止，残留工作可追踪 |
+| 工具忽略取消 | 阻止协作退出并耗尽软预算 | 记录未回收任务，进入外层终止流程 |
 
-### 8.2 灰度演练验收指标
+先在应用层运行事件驱动测试，再通过实际网关复用连接，最后执行带宽限期的 Pod 删除。分层执行可以区分准入逻辑错误、代理转发延迟与容器终止机制失效，避免把不同原因归为同一种断连。
 
-正式放量前我给自己定的验收线是：在 20 并发、持续 5 分钟的滚动重启演练中，应用侧 5xx 为 0，异常 SSE 断开率低于 0.1%，最大排空耗时不超过 25 秒，强杀次数为 0，且排空期间 P99 延迟上浮不超过 8%。
+### 7.3 用外部证据确认退出
 
-达到这个标准后，一次发布 4 台 Pod 的耗时从原来的 45 秒变成约 2 分 10 秒，看似慢了，却换来了零丢单和零重复工单。对 Agent 场景来说，少一次上下文丢失和重复副作用，远比发版快几十秒更值钱。
+在关闭准入的瞬间记录活跃令牌集合。到审计截止点，把这批令牌按正常结束、异常结束、取消结束和仍未结束分类。各类互斥且总量应等于初始集合大小，迟到拒绝量单独统计。
 
-落地之后我把这套演练做成了每周一次的例行巡检，每次随机挑一台预发实例注入 SIGTERM，并在发布平台展示排空耗时与中止数两条曲线。只要曲线出现抬升，就说明某个新工具可能缺少超时控制，提前在预发暴露，远比线上凌晨被报警叫醒划算得多。
+请求终态与业务终态需要分别核对。取消结束的请求可能对应已经创建的工单，正常结束的 HTTP 请求也可能携带工具错误。按业务操作号关联持久记录，才能判断重试是否产生重复副作用。
+
+进程收到 `SIGKILL` 后无法补写最后一条日志。退出原因应结合容器终止状态、节点事件和外部采集记录判定。仅凭应用日志缺少结束标记，无法区分强制终止、日志丢失和采集延迟。
+
+### 7.4 从异常记录定位瓶颈
+
+排空耗时应从首次关闭准入开始，分别记录最后一次业务完成、最后一次流关闭和进程退出的时间。若业务计数已归零而连接仍未释放，优先检查事件生产循环、队列结束标记和代理背压。
+
+若登记表中持续存在同一个工具类型，可按等待阶段拆分耗时。连接池等待过长时，增加工具运行期限可能进一步加剧排队；远端已经返回而本地事务迟迟没有提交时，则应检查锁等待与事务边界。
+
+另一个值得区分的指标是拒绝量与重试量。假设同一次调用在路由更新期间连续命中旧实例，多次拒绝可能只对应一个业务操作。按尝试次数统计可评估网关负担，按操作号去重后统计才能估计受影响的业务范围。
+
+观测系统中适合用工具类别、关闭阶段和结束原因作为聚合维度。请求编号与操作号属于高基数字段，更适合记录在受控的追踪明细中。日志不应包含完整工具参数、会话凭据或未经脱敏的工单内容。
+
+最终验收以可恢复性为准：关闭准入后没有新的业务执行，已登记请求有可解释的结束状态，交付未确认的写操作能按原操作号核对。满足这些条件后，再依据排空耗时分布调整宽限期和发布并发度。

@@ -1,348 +1,435 @@
 # Docker 镜像验签准入实战：Cosign 无密钥签名与流水线拦截
 
-> 去年底我们的预发集群排查一起依赖投毒事件，发现某个基础镜像 tag 被重推后，摘要悄悄变了却没人报警。
-> 更麻烦的是排查日志时发现，仅靠 `docker pull` 拉下来的摘要根本无法自证「是谁构建的、经过哪条流水线」。
-> 后来我们引入 Sigstore Cosign 无密钥签名与集群准入拦截，把镜像签名、SBOM 证明和验签门禁串成闭环。
-> 这篇复盘完整拆解无密钥信任链、流水线落点、Kyverno 拦截配置以及六个最容易翻车的坑。
+同一条镜像引用 `ghcr.io/acme/pay-api:stable`，在发布审批和节点拉取时可能指向不同内容。即使两份镜像都有合法签名，后一次拉取的版本也未必在本次审批范围内。
 
-## 一、容器供应链攻击与验签痛点
+解决这个问题需要分别检查三个条件：发布单指定哪个摘要，哪个身份签署了该摘要，最终写入 Pod 的镜像引用是否仍指向这个摘要。三项检查分布在构建、发布和集群准入三个阶段。
 
-### 1.1 一次镜像篡改溯源事故
+## 一、标签变化与镜像内容的对应关系
 
-某次预发环境出现诡异启动失败，排查发现业务容器里的一个公共工具镜像被重新打上了 `v2.4-latest` 标签。应用 YAML 里写的是浮动 tag，拉取后镜像摘要与前两天运行记录里的摘要相差 14 MB。
+### 同一标签的两次解析
 
-起初以为是镜像仓库同步延迟，翻看构建日志才发现这段时间并没有对应的流水线构建记录。很可能是有人从开发机手动 `docker push` 覆盖了同名标签，甚至带入了一份未审批的 `curl | sh` 初始化脚本。
+假设测试仓库中有两份不同的镜像清单，摘要分别记作 A 和 B。先让 `stable` 指向 A，记录发布单中的摘要，再把标签移动到 B。实验只改变标签映射，不删除原有清单和签名。
 
-那次事故给团队敲了警钟。如果生产编排也允许使用可变 tag，且缺少加密验签与主体绑定，攻击者即使拿到仓库写权限，也能神不知鬼不觉地替换镜像内容。
-
-更让人后怕的是事后复盘耗时。排查过程中我们翻遍了镜像仓库审计日志、CI 任务记录和宿主机拉取日志，由于不同系统时间戳未对齐、推送人字段又只记了机器人账号，整整花了六个小时才拼出变更链路。
-
-### 1.2 为什么只靠摘要还不够
-
-出事之后很多同学提议在部署 YAML 里全部改用 `image@sha256:...` 锁定摘要，这当然能挡住「同名 tag 漂移」。但摘要只证明内容没变，不回答最核心的两个信任问题：这个内容究竟是谁构建的？
-
-如果一个开发人员直接从本地机器构建并推送恶意镜像，再把它的摘要填进配置库，单靠摘要校验会一路绿灯放行。安全防线需要验证的不是「字节没变过」，而是「这批字节由受信任流水线和源码生成」。
-
-一个供应链完整信任链至少需要三件事同时成立：内容绑定不可篡改的摘要、构建者身份可经密码学验证、签名动作留存在可审计的透明度日志中。
-
-早期的 GPG 签名或手工管理 RSA 密钥对很容易演变成私钥文件散落在 CI 变量和本地磁盘的隐患。私钥一旦泄露，攻击者就能给任意恶意镜像签出合法签名，验签系统形同虚设。
-
-而且手工密钥往往伴随漫长的轮换阵痛：一个团队共用一套签名密钥、离职后没人记得备份口令、CI 节点重装导致密钥丢失，这类事故在落地前半年非常普遍。
-
-## 二、容器无密钥签名架构深度对比
-
-### 2.1 无密钥信任链工作原理
-
-Cosign 作为 Sigstore 项目的核心 CLI，最常被采用的是无密钥（Keyless）签名模式。整个流程不生成也不保存长期私钥，而是借用 CI 平台或身份提供方签发的短期 OIDC 令牌证明「此时此刻我是谁」。
-
-Cosign 用这个 OIDC 令牌向 Fulcio 证书颁发机构申请一张有效期仅 10 分钟的短时 X.509 证书，证书里把构建者邮箱、Workflow 仓库路径等 OIDC 声明写进 SAN 扩展字段。
-
-随后私钥在内存中生发、只用于对镜像摘要和证书联合做一次签名，签完立即销毁。签名、证书和证明记录同步提交给 Rekor 透明度日志，换取一条包含日志索引与时间戳的公开回执。
-
-验证方拿到镜像后，只需确认证书链追溯到根信任仓库、证书在签发时刻有效、签发者 OIDC 主体符合白名单，并且 Rekor 查询到的条目内容与本地签名包逐字节一致，即可证明镜像未被掉包。
-
-```mermaid
-flowchart LR
-    A[CI 构建推送镜像] --> B[获取不可变 Digest]
-    B --> C[换取短期 OIDC 令牌]
-    C --> D[向 Fulcio 申请证书]
-    D --> E[内存临时密钥签署]
-    E --> F[上传签名到 OCI 仓库]
-    F --> G[写入 Rekor 日志]
-    G --> H[返回带索引的签名包]
-```
-
-### 2.2 密钥托管与私钥管理模式
-
-并非所有场景都适合无密钥模式。比如银行核心机房、受监管的金融专有云，OIDC 联邦连接受限，或者审计要求必须使用硬件安全模块保留长期私钥指纹。
-
-我们在集团内部实测了三种主流方案：无密钥签名、本地加密密钥对、以及云厂商 KMS/HSM 托管密钥。三者各有明确的边界，不能盲目一刀切。
-
-Keyless 模式上线最快，零私钥运维，但强依赖 OIDC 与 Rekor 的可用性；KMS 托管模式签署延迟略高，每次签名多 40 到 90 毫秒，但满足强合规且支持密钥审计日志。
-
-实际落地时，我们把核心生产集群设为「Keyless 优先、KMS 兼容兜底」，允许第三方采购镜像走独立白名单公钥校验，避免把整个供应链押在单一签发方式上。
-
-| 签名模式 | 私钥生命周期 | 身份溯源方式 | 离线环境可用性 | 核心优势 | 主要短板 |
-| --- | --- | --- | --- | --- | --- |
-| Keyless 无密钥 | 内存临时，约10分钟 | OIDC SAN 主体规则 | 差，需私有 Sigstore | 零私钥运维、审计天然 | 依赖外部身份与日志服务 |
-| 本地 Cosign 密钥对 | 长期文件或密码加密 | 公钥指纹与仓库绑定 | 好，可全离线运行 | 架构简单、命令直观 | 私钥轮换与防泄漏压力大 |
-| KMS / HSM 托管 | 长期密钥不出硬件 | KMS 密钥 ID 与角色 | 中，内网 KMS 可支持 | 符合强合规与硬件隔离 | 跨云绑定、验签延迟略增 |
-| 混合双层签名 | 临时+长期双签 | 双路径交叉验证 | 好，支持断网回退 | 平滑迁移期兼容新旧 | 制品附加元数据增多 |
-
-## 三、流水线自动签名与证明归档
-
-### 3.1 构建产物摘要锁定
-
-签名对象必须是镜像的不可变 Digest，而不是可覆盖的 Tag。如果把 `registry.example.com/api:v1.3` 传给 `cosign sign`，后续同 tag 重推就会导致验签结论和实际拉取内容错位。
-
-标准做法是在构建阶段开启 Buildx 的 provenance 输出，使用 `--iidfile` 保存校验摘要，或读取 `buildx imagetools inspect --format '{{json .Manifest.Digest}}'` 拿到实际推送后的清单摘要。
-
-同时多架构镜像要注意清单层级。多架构镜像顶层是 manifest list，各架构子清单有独立摘要，签名时通常统一签顶层清单摘要，并在准入侧校验拉取前先解析清单再验签。
-
-还有一个容易忽视的细节：部分老版本 Buildx 推送空缓存层或 BuildKit 内联缓存会在镜像仓库生成额外清单，必须确认流水线取到的 Digest 与 `docker pull` 后 `RepoDigests` 返回的完全一致。
-
-### 3.2 流水线无密钥签名配置
-
-以 GitHub Actions 为例，无密钥签名仅需给 Job 授予 `id-token: write` 与 `packages: write` 权限，即可让 Cosign 自动通过内置 OIDC 端点获取临时令牌。下面是我们线上验证过的精简工作流片段。
-
-```yaml
-name: build-sign
-on: { push: { branches: [main] } }
-permissions: { contents: read, id-token: write, packages: write }
-jobs:
-  sign:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - id: b
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          tags: ghcr.io/acme/pay-api:${{ github.sha }}
-      - uses: sigstore/cosign-installer@v3
-        with: { cosign-release: v2.4.1 }
-      - run: cosign sign --yes ghcr.io/acme/pay-api@${{ steps.b.outputs.digest }}
-```
-
-如果是自建 GitLab CI 或 Jenkins，则先用变量把 OIDC 联合令牌写入环境变量，再显式调用 `cosign sign --yes` 并传入目标 Digest。签完后顺手调用 `cosign attach sbom` 或 `cosign attest` 挂载 CycloneDX 清单。
+在标签移动前后各执行一次下列查询。示例依赖 Docker Buildx 和 Bash，仓库地址需要替换成可读的测试仓库。第一条输出中的顶层 `Digest` 表示本次解析结果，第二条按预先记录的摘要读取原对象。
 
 ```bash
 set -euo pipefail
-IMAGE="harbor.example.com/pay/pay-api"
-DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${CI_COMMIT_SHA}" \
-  --format '{{json .Manifest.Digest}}' | tr -d '"')
-FULL_REF="${IMAGE}@${DIGEST}"
-cosign sign --yes "${FULL_REF}"
-cosign attest --yes --predicate provenance.json \
-  --type slsaprovenance "${FULL_REF}"
-echo "signed ${FULL_REF}"
+image=ghcr.io/acme/pay-api
+: "${APPROVED_DIGEST:?需要发布单中的完整摘要}"
+[[ $APPROVED_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+docker buildx imagetools inspect "$image:stable"
+docker buildx imagetools inspect "$image@$APPROVED_DIGEST"
 ```
 
-签名制品存放方式也影响后续准入速度。OCI 1.1 Referrers API 把签名和 SBOM 作为独立附属制品挂在原镜像旁，无需污染原 tag 列表；旧版 `.sig` 后缀 tag 兼容性更广，但容易在清理策略中误删。
+若原清单仍可读取，第二次实验的两条查询将分别得到 B 和 A。若 A 已被回收，按摘要查询会失败，不会自动改取 B。仓库保留规则因此直接影响历史版本能否回滚。
 
-我们在 Harbor 2.10 以上版本统一开启了 OCI 1.1 Referrers 索引，同时配置镜像清理规则排除签名附件，避免有人误按「保留最近 10 个 Tag」把历史签名连带清掉。
+摘要是对特定对象字节序列的标识，不是体积指标。两个 SHA-256 摘要的十六进制部分都是 64 个字符，无法从字符差异推断镜像增加了多少字节。下载量还取决于节点已有的层。
 
-| 制品存储方式 | 存储位置 | 兼容性 | 清理风险 | 推荐阶段 |
+### 签名与审批的区别
+
+Cosign 接受标签作为输入时，需要先把标签解析为摘要。签名覆盖的是包含该摘要的载荷，标签后续移动不会改变已签署的内容，也不会把原签名转移给新对象。
+
+下表假设审批记录固定为 A，签名策略只接受指定发布工作流，且仓库权限和验证材料均正常。表中的验签结论针对当前解析结果，不代表整个发布请求的最终结论。
+
+| 请求引用 | 解析结果 | 可用签名 | 身份验签 | 与审批记录比较 |
 | --- | --- | --- | --- | --- |
-| OCI Referrers 附件 | 原仓库旁路索引 | 需仓库支持 OCI 1.1 | 低，随制品生命周期 | 新建集群首选 |
-| `.sig` 后缀 Tag | 同仓库独立 tag | 全版本工具兼容 | 中，易被保留策略误删 | 老版本仓库过渡 |
-| Rekor 透明日志回执 | 外部日志服务 | 需联网或私有部署 | 极低，不可篡改 | 审计与溯源必选 |
-| 本地签名 Bundle 文件 | 制品库对象存储 | 需离线分发 | 中，版本易失配 | 纯离线交付场景 |
+| 移动前的 `stable` | A | 发布工作流签署 A | 通过 | 一致 |
+| 移动后的 `stable` | B | 仅有 A 的签名 | 不通过 | 不一致 |
+| 移动后的 `stable` | B | 发布工作流也签署 B | 通过 | 不一致 |
+| 固定摘要 A | A | 仅测试工作流签署 A | 不通过 | 一致 |
 
-## 四、准入控制策略与拦截引擎
+第三行说明了自动补全摘要的局限。准入控制器可以固定请求到达时解析出的 B，却无法从标签推断审批时选中的是 A。受审批约束的部署清单应直接使用发布单中的完整摘要。
 
-### 4.1 集群准入策略模板编写
+审批记录本身也需要权限控制。若提交部署请求的账号可以同时修改期望摘要和待部署引用，两者相等只能说明输入彼此一致。独立审批系统或受保护的配置分支可以提供可信的比较基准。
 
-签名做完不代表防线闭合，真正的拦截动作发生在 Kubernetes API Server 的准入阶段。我们在集群里部署 Kyverno，对指定命名空间内的 Pod 镜像执行强制验签策略。
+## 二、无密钥签名如何绑定工作流身份
 
-策略核心有三个要点：一是 `mutateDigest: true` 自动把 Pod 中的镜像 tag 解析替换为已校验过的 Digest，防止验签后到真正调度期间被替换；二是配置明确的 OIDC 颁发者与主体正则；三是把 `verifyImages` 规则设为阻断而不是仅审计。
+### 从临时密钥到证书
+
+无密钥签名省去的是长期签名私钥的分发与保存。签名进程仍需生成临时密钥对，持有私钥并向证书颁发机构 Fulcio 证明对该密钥的控制权。临时公钥在申请证书时就已存在。
+
+以 GitHub Actions 为例，获授权的作业可以请求 OpenID Connect（OIDC）令牌。Fulcio 检查令牌来源、受众和有效期等条件，再根据受支持的身份声明将工作流身份与公钥绑定到短期证书中。
+
+证书的主题备用名称（SAN）可以是工作流文件对应的 URI。OIDC 颁发者则由证书扩展记录。两者与证书链中的颁发机构名称含义不同，不能把 Fulcio 的服务地址填入 OIDC 颁发者字段。
+
+```mermaid
+flowchart TD
+    A[构建并推送] --> B[清单或索引摘要]
+    C[作业取得 OIDC 令牌] --> F[Fulcio 核验身份与公钥]
+    D[生成临时密钥对] -->|公钥及持有证明| F
+    D -->|私钥| G[签署含摘要的载荷]
+    B --> G
+    F --> H[短期证书]
+    H --> I[提交 Rekor 日志条目]
+    G --> I
+    I --> J[保存签名及验证材料]
+    H --> J
+    G --> J
+```
+
+图中箭头表示数据依赖。镜像仓库负责分发镜像和关联制品，Rekor 负责记录可审计的签名事件。透明日志不保存可供节点运行的镜像层，也不负责决定哪个仓库有权部署到生产环境。
+
+公共日志可能暴露证书身份、制品摘要等元数据。即使镜像仓库为私有，写入公共日志的信息也不会自动继承仓库访问限制。启用非交互式签名前需要确认相关信息允许公开。
+
+### 验证时间与证书有效期
+
+验签端需要根据受信任的根验证证书链，用证书中的公钥检查签名，并确认载荷中的摘要等于目标摘要。身份策略还要同时约束证书中的工作流身份和 OIDC 颁发者。
+
+短期证书过期并不意味着历史签名自动失效。验证器需要可信时间证据，例如经过验证的 Rekor 签名时间戳，以判断签名在证书有效期内是否已经存在。未经验证的构建时间不能代替这项证据。
+
+假设证书有效区间为 UTC 12:00 至 12:10，受信任日志提供的有效时间证据为 12:04。到 13:00 再验签时，证书当前已经过期，但时间条件仍可能满足。其余身份与内容检查仍须通过。
+
+若唯一可信记录产生于 12:12，仅凭签名载荷中声明的 12:03，无法证明签名在有效期内已经存在。排查时要分别对照证书边界、日志时间证据和验证端时钟，不能只检查当前日期。
+
+### 长期密钥的适用条件
+
+签名机制的选择取决于可信身份来自何处，以及验证端能取得哪些材料。下表比较三类配置的授权依据，未假定某种方式具有固定的网络延迟或可用性优势。
+
+| 方式 | 签名授权依据 | 验证端信任依据 | 轮换时需要处理的对象 |
+| --- | --- | --- | --- |
+| 无密钥签名 | 作业身份与临时私钥 | 证书链、身份规则及可信时间证据 | 身份映射、证书根与日志公钥 |
+| 文件密钥 | 私钥文件访问权及解密权限 | 经独立渠道确认的公钥 | 私钥副本、口令与受信公钥集合 |
+| 托管密钥 | 密钥服务的签名调用权限 | 指定密钥版本对应的公钥 | 服务授权、版本映射与旧公钥 |
+
+托管密钥的签名能证明相应密钥参与了操作，但调用方身份通常需要结合密钥服务审计记录确认。多个作业共享同一授权角色时，仅凭公钥验签结果无法区分具体工作流。
+
+迁移期间若允许任一签名通过，实际接受范围是两套授权规则的并集。若要求构建方和审批方共同签署，则需要分别验证两类身份，并确认两份签名指向同一个摘要。相同身份重复签名不代表独立审批。
+
+## 三、从构建输出传递不可变镜像引用
+
+### 区分清单与索引摘要
+
+OCI 镜像清单引用配置对象和文件系统层，多平台索引则引用若干清单。配置摘要、平台清单摘要和顶层索引摘要可能同时出现在构建日志中，三者不能互换使用。
+
+假设索引 I 引用两个平台清单 X 和 Y。签署 I 会绑定其中记录的子清单摘要。节点按 I 选择 X，再按描述符核对内容，可以沿引用关系验证完整性，但直接对 X 查找签名未必有结果。
+
+若部署配置直接引用 X，按目标摘要查找签名的策略就需要 X 的签名。若部署配置引用 I，策略应检查 I。排障时先确定请求中的对象层级，再比较签名所在位置和节点实际选择的平台。
+
+即使只指定一个目标平台，构建工具也可能为了附加证明输出索引。判断依据是仓库返回的媒体类型和描述符，而非构建命令里的平台数量。下列查询列出索引中的全部描述符，便于区分运行镜像与辅助对象。
+
+```bash
+set -euo pipefail
+: "${REF:?需要完整的仓库名和摘要引用}"
+docker buildx imagetools inspect --raw "$REF" |
+  jq -r 'if has("manifests") then
+    .manifests[] | [.digest, .mediaType, .platform.os,
+      .platform.architecture, .annotations["vnd.docker.reference.type"]] | @tsv
+  else
+    ["manifest", .mediaType, .config.digest] | @tsv
+  end'
+```
+
+输出中的 `unknown` 平台可能对应构建证明，需结合注解和对象类型判断。把所有描述符都当作可运行平台，会导致平台数量统计错误，也可能让漏洞扫描任务选错输入对象。
+
+### 构建作业的权限配置
+
+以下假设源码仓库为 `acme/pay-api`，工作流文件为 `.github/workflows/release.yml`，只处理 `main` 分支的推送。示例使用普通工作流，不涉及可复用工作流的身份映射。
+
+示例按 Cosign 2.x 传统镜像签名存储方式说明。两个 YAML 片段属于同一文件，第二段直接续在第一段的步骤列表后。仓库根目录需要有可构建的 Dockerfile，且该仓库的令牌有权写入目标 GHCR 包。
+
+```yaml
+name: release
+on:
+  push:
+    branches: [main]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/acme/pay-api
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+```
+
+`id-token: write` 用于请求身份令牌，不授予镜像仓库推送权限。`packages: write` 允许在包授权范围内写入制品，但不能替代客户端登录。已有包未授权给源码仓库时，作业声明权限仍可能不足。
+
+```yaml
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+      - name: Sign pushed digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+          ref="$IMAGE@$DIGEST"
+          cosign sign --yes "$ref"
+          printf 'Signed: %s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+```
+
+构建步骤直接提供推送结果的摘要，签名步骤不再按提交标签反查。即使同一次提交触发两次构建，基础镜像更新、依赖解析变化或构建时间不同，都可能产生不同摘要。提交号适合检索，不适合替代内容标识。
+
+作业摘要仅供显示。跨作业发布时，应把同一份构建输出作为结构化字段交给审批环节，至少记录完整仓库名、清单摘要、源码提交和构建运行标识。签名步骤失败时不得创建可部署的发布记录。
+
+示例中的版本用于说明接口组合，不是生产版本建议。正式配置需要选择受维护且相互兼容的版本，将外部 Action 固定到经过审核的完整提交号，并保护工作流文件和默认分支的修改权限。
+
+同一作业内的步骤共享作业权限。若构建要执行不受信任的代码，应将签名单独放入受保护的作业，限制可调用方，并从可信构建记录核对输入摘要。仅把任意字符串传给独立签名作业并不能保证构建来源。
+
+### 发布前的独立验签
+
+发布端从已批准记录取出 `APPROVED_DIGEST`，从待部署配置读取 `CANDIDATE_REF`。下例只允许规范化的仓库名加摘要，不接受同时带标签和摘要的其他写法，以简化字符串比较。
+
+```bash
+set -euo pipefail
+repo=ghcr.io/acme/pay-api
+issuer=https://token.actions.githubusercontent.com
+identity=https://github.com/acme/pay-api/.github/workflows/release.yml@refs/heads/main
+[[ ${APPROVED_DIGEST:?} =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+REF="$repo@$APPROVED_DIGEST"
+[[ ${CANDIDATE_REF:?} == "$REF" ]] || exit 3
+cosign verify --certificate-identity "$identity" \
+  --certificate-oidc-issuer "$issuer" "$REF" >/dev/null
+printf 'verified %s\n' "$REF"
+```
+
+示例依赖 Cosign 的验签退出状态，标准错误保留诊断信息。输出重定向只隐藏成功结果，不会改变退出状态。若发布系统另有命令包装层，还要确保非零状态能传递到最终的发布判断。
+
+精确身份中的路径、文件扩展名和 Git 引用都参与匹配。工作流从 `release.yml` 改名为 `release.yaml` 就会改变期望值。身份变更需要独立审查，不应在失败后从待验证证书自动提取新的信任条件。
+
+## 四、集群准入如何约束最终镜像引用
+
+### 策略范围与验证条件
+
+流水线验签只约束经过该流水线的请求。Kubernetes 准入检查发生在 API 请求处理期间，可以覆盖其他客户端提交的匹配资源。两处应采用一致的仓库、身份和颁发者约束。
+
+下例采用 Kyverno 1.12 系列的 `ClusterPolicy` 写法，目标为 `pay-test` 命名空间内的 Pod。策略关闭控制器规则自动生成，便于单独观察 Pod 创建请求。其他版本需按已安装的 CRD 核对字段。
 
 ```yaml
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
-metadata: { name: verify-cosign-keyless }
+metadata:
+  name: pay-signature
+  annotations:
+    pod-policies.kyverno.io/autogen-controllers: none
 spec:
   validationFailureAction: Enforce
   background: false
   rules:
-    - name: check-keyless
+    - name: release
       match:
         any:
-          - resources: { kinds: [Pod], namespaces: [prod-pay, prod-core] }
+          - resources: {kinds: [Pod], namespaces: [pay-test]}
       verifyImages:
-        - imageReferences: ["harbor.example.com/pay/*"]
-          mutateDigest: true
-          verifyDigest: true
-          required: true
+        - imageReferences: ["ghcr.io/acme/pay-api:*", "ghcr.io/acme/pay-api@*"]
           attestors:
             - entries:
-                - keyless:
-                    subject: "https://github.com/acme/pay-org/*"
-                    issuer: "https://token.actions.githubusercontent.com"
-                    rekor: { url: https://rekor.sigstore.dev }
+              - keyless:
+                  subject: https://github.com/acme/pay-api/.github/workflows/release.yml@refs/heads/main
+                  issuer: https://token.actions.githubusercontent.com
+                  rekor: {url: https://rekor.sigstore.dev}
 ```
 
-注意 `subject` 字段不要图省事写成 `.*`，否则任何匿名 GitHub 账号甚至外部 Fork 仓库发出的 PR 只要拿到 OIDC 令牌，就能给镜像签上有效证书。
+示例沿用该版本默认开启的三个选项。`mutateDigest` 要求对匹配的标签引用补充解析得到的摘要，`verifyDigest` 检查摘要条件，`required` 要求匹配镜像具有验证结果。最终对象可能保留原标签并带上摘要，判断依据是摘要部分的实际值。
 
-我们的标准写法是把主体细化到组织与流水线层级，比如限定 `ref:refs/heads/main` 或特定 tag 前缀，确保测试分支构建的产物不可能直接混入生产支付命名空间。
+`imageReferences` 是选择器，不是仓库白名单。其他仓库的镜像不会因为缺少上述签名而被这条规则拒绝。若命名空间只允许特定仓库，需要另设来源限制，并覆盖普通容器、初始化容器和适用的临时容器操作。
 
-### 4.2 自定义准入校验逻辑
+策略也没有读取发布单。若所有提交路径都必须遵循逐次审批，还需限制部署写权限，或让准入端从受保护的数据源核对环境、工作负载和允许的摘要集合。请求方可随意填写的注解不能作为批准凭据。
 
-对于未上 Kyverno 的 IDC 老集群，或者需要在发布流水线发版前做「先验签再连集群」的网关校验，我们写了一套 Python 准入校验器封装 Cosign 输出解析。
+### 区分控制器与容器组
 
-它不依赖盲目信任退出码，而是逐条校验证书 SAN 主体、OIDC 颁发者、摘要一致性以及 Rekor 透明日志条目是否存在，任一不匹配立即拒绝并输出结构化审计事件。
+在关闭自动生成的示例中，创建 Deployment 与创建 Pod 是两个不同的准入请求。前者可以成功保存，后续 ReplicaSet 创建 Pod 时才可能因验签失败被拒绝。此时 Deployment 的存在不能证明发布成功。
 
 ```mermaid
 sequenceDiagram
-    participant Dev as 发布流水线
-    participant API as K8s API Server
-    participant WH as 验签准入 Webhook
-    participant Reg as 镜像仓库
-    Dev->>API: 提交 Deployment(Tag)
-    API->>WH: AdmissionReview 回调
-    WH->>Reg: 解析 Digest 与签名附件
-    WH->>WH: 校验证书 SAN、OIDC 与 Rekor
-    alt 校验通过
-        WH-->>API: Patch 替换为不可变 Digest
-        API-->>Dev: 放行并创建 Pod
-    else 缺签名或主体不符
-        WH-->>API: 拒绝并返回原因
-        API-->>Dev: 拦截并写审计日志
+    participant P as 发布端
+    participant A as API Server
+    participant C as 工作负载控制器
+    participant K as Kyverno
+    participant R as 镜像仓库
+    P->>A: 提交 Deployment
+    A-->>P: 返回控制器对象
+    C->>A: 请求创建 Pod
+    A->>K: 处理匹配的准入请求
+    K->>R: 查询目标摘要和关联签名
+    R-->>K: 返回验证材料或错误
+    alt 身份和摘要符合策略
+        K-->>A: 返回必要的变更并通过验证
+        A-->>C: 保存 Pod
+    else 签名条件不满足
+        K-->>A: 拒绝请求
+        A-->>C: 返回策略错误
     end
 ```
 
-```python
-import json, subprocess
+图中合并了变更和验证阶段。实际排查需要区分哪个阶段返回错误，以及其他变更控制器是否注入了额外镜像。检查最终 Pod 的全部镜像字段比只检查原始 Deployment 模板更能说明实际覆盖范围。
 
-ISSUER = "https://token.actions.githubusercontent.com"
-SUB_RE = r"^https://github.com/acme/pay-org/.*"
+### 服务端预检与结果比对
 
-def verify_gate(ref: str) -> tuple[bool, str]:
-    if "@sha256:" not in ref:
-        return False, "digest required"
-    cmd = ["cosign", "verify", "--output", "json",
-           "--certificate-identity-regexp", SUB_RE,
-           "--certificate-oidc-issuer", ISSUER, ref]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    if p.returncode != 0:
-        return False, p.stderr.strip()[:100]
-    data = json.loads(p.stdout)
-    return (bool(data), "verified" if data else "empty bundle")
-```
-
-策略上线初期不要一把锁死全部命名空间。我们先用 `Audit` 模式跑了三天全量流量，统计出历史遗留的 47 个未签名镜像，由业务方按优先级补齐流水线后再切到 `Enforce`。
-
-切换当天还要同步把治理动作下沉到 CI 模板：凡是新建发布流水线必须调用统一签名 Action，不再允许各团队手写野生 `docker build && docker push` 脚本。
-
-| 校验策略级别 | 必检条件 | 不合规动作 | 适用集群环境 |
-| --- | --- | --- | --- |
-| L1 仅审计摘要 | 禁止浮动 latest，必须带 Digest | 记录警告不阻断 | 预发与测试环境 |
-| L2 强制验签 | Cosign 签名有效且 OIDC 主体匹配 | 直接拒绝创建 Pod | 核心生产集群 |
-| L3 验签加物料 | L2 + SBOM 存在且无阻断级 CVE | 阻断并转安全人工复核 | 支付与核心风控集群 |
-| L4 溯源强认证 | L3 + SLSA 构建证明校验通过 | 只放行可信构建器产物 | 高敏合规生产域 |
-
-## 五、构建产物溯源与物料联动
-
-### 5.1 软件物料清单与溯源
-
-签名解决「谁签的」，证明（Attestation）解决「怎么造的、里面有什么」。我们把 CycloneDX 格式的 SBOM 在构建阶段生成并随同 `cosign attest` 一起入库。
-
-准入侧在验签通过后再调用 `cosign verify-attestation` 展开底层 Payload，核对基础镜像基础标签、构建 Git 提交号是否与发布单一致，并对 SBOM 里声明的高危漏洞做联锁。
+下例使用已存在的隔离测试命名空间，假设策略已生效，相关 Webhook 支持服务端试运行。`kubectl run` 直接构造 Pod，避免把控制器资源提交成功误判为 Pod 验签通过。
 
 ```bash
-REF="harbor.example.com/pay/pay-api@sha256:9f2a..."
-cosign verify-attestation --type slsaprovenance \
-  --certificate-identity-regexp '^https://github.com/acme/pay-org/.*' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  "${REF}" | jq -r '.payload' | base64 -d \
-  | jq '.predicate.buildDefinition'
-
-cosign verify-attestation --type cyclonedx "${REF}" \
-  | jq -r '.payload' | base64 -d | jq '.predicate.components | length'
+set -euo pipefail
+probe() {
+  kubectl -n pay-test run signature-probe --restart=Never \
+    --image="$1" --dry-run=server -o json |
+    jq -er '.spec.containers[] | select(.name == "signature-probe") | .image'
+}
+actual=$(probe "${CANDIDATE_REF:?}")
+printf 'admitted image: %s\n' "$actual"
+[[ $actual == *"@${APPROVED_DIGEST:?}" ]] || exit 4
 ```
 
-注意 `cosign verify-attestation` 的输出是 JSON Lines（DSSE 包装记录），每行 Base64 编码后的 Payload 才是真正的 in-toto 声明。脚本解析时不要直接对整段 stdout 用 `json.loads`，必须按行逐条展开。
+服务端试运行返回经过准入处理的对象，但不持久化，也不会调度节点或实际拉取镜像。若请求在权限检查阶段已被拒绝，验签规则可能根本没有执行，需要根据错误来源区分权限问题和策略结果。
 
-### 5.2 吊销与信任根轮换机制
+测试标签补全时，可将 `CANDIDATE_REF` 设为测试标签并保持期望摘要不变。若标签移到另一份合法签名的镜像，准入可能成功，而脚本返回状态 4。该结果正好区分签名有效和版本获批两个条件。
 
-很多团队以为无密钥签名没有吊销问题，其实一旦某条流水线被攻破或 OIDC 配置写错，必须在短时间内让历史签名失效。我们维护了两层防线：短时证书天然 10 分钟过期，且策略侧随时可收紧 `subject` 正则。
+## 五、构建来源与软件物料的独立验证
 
-若发生构建机泄露，安全团队会立刻在 Kyverno 策略里修改白名单正则并下发新版签名审计基线，同时用 `cosign clean` 清理关联仓库中的异常签名。遇到 Sigstore TUF 根证书轮换时，需提前同步更新边缘集群本地的 `~/.sigstore` 缓存。
+### 声明内容与签名对象
 
-每个季度我们还会做一次红蓝对抗演练：模拟在测试流水线伪造一条过期证书签名并提交发版，验证准入 Webhook 与发行门禁能否在三秒内准确拦截，且告警能准确落到对应变更单。
+镜像签名表示某个身份签署了指定摘要。若需要限制源码仓库、提交号或构建器，还要读取带签名的构建来源证明。工作流文件路径固定，并不保证每次构建都检出了触发事件对应的提交。
 
-## 六、离线环境与混合云验签落地
+软件物料清单（SBOM）描述组件及其版本关系。清单作为普通附件存在时，仅能说明仓库提供了该文件。要把清单作为准入依据，需要核验声明签名、声明绑定的目标摘要和被授权的清单生成身份。
 
-### 6.1 私有化信任根部署方案
-
-公有云上直接连 `rekor.sigstore.dev` 最省事，但金融机房或政务内网不允许准入控制异步请求外网。我们在内网复刻了一套私有 Sigstore 组件：Dex 充当 OIDC 身份桥、私有 Fulcio 签发证书、私有 Rekor 保存日志、TUF 仓库托管根信任文件。
-
-所有集群节点和 CI 运行器统一通过环境变量指向内网服务，并提前镜像拉取所需 TUF 元数据。这样即使在断网隔离的 GPU 集群里，也能完成端到端无密钥签发与准入核验。
-
-```yaml
-cosign:
-  fulcioURL: "https://fulcio.corp.internal"
-  rekorURL: "https://rekor.corp.internal"
-  tufRootURL: "https://tuf.corp.internal/root.json"
-  oidcIssuer: "https://dex.corp.internal/dex"
-  validForMinutes: 10
-  cache:
-    tufDir: "/var/cache/sigstore/tuf"
-    rekorCheckpointTTL: "5m"
-kyverno:
-  resourceCacheTTL: "10m"
-```
-
-私有 Rekor 使用对外只读、对内 mTLS 限写的方式暴露接口，并定期把日志树头哈希同步到离线冷备存储。这样即便主站遭遇运维误删，也能凭历史检查点核对签名连续性。
-
-### 6.2 离线缓存与故障兜底策略
-
-私有化部署之后最怕「密钥设施抖动导致全集群无法扩缩容」。我们压测过：如果每次创建 Pod 都回源查 Rekor 和拉取签名，集群 kube-api 在 500 Pod/分钟扩容峰值下，Webhook 通道会被拖垮到全量超时。
-
-于是我们在准入 Webhook 层增加合规缓存：以 `namespace + image_digest + policy_version` 为键，缓存验签通过结论 10 分钟；认证服务短暂抖动时仅放行 10 分钟内已核验通过的同摘要镜像，未知摘要一律拒绝，绝不做全局 Fail-Open。
-
-Webhook 的 `timeoutSeconds` 也要控制在 5 秒以内并配置 `failurePolicy: Fail`，同时为高危组件预留核心命名空间例外，防止误操作把整个集群控制面卡死。
-
-同时全量准入结果和拒绝记录入审计库，方便按天导出拦截报表并追踪违规团队整改进度。
-
-```sql
-CREATE TABLE image_admission_audit (
-    id BIGSERIAL PRIMARY KEY,
-    cluster_name VARCHAR(64) NOT NULL,
-    namespace VARCHAR(64) NOT NULL,
-    image_digest CHAR(71) NOT NULL,
-    issuer TEXT,
-    subject TEXT,
-    decision VARCHAR(16) NOT NULL,
-    reject_reason TEXT,
-    checked_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-SELECT reject_reason, COUNT(*) AS blocked_cnt
-FROM image_admission_audit
-WHERE decision = 'DENY' AND checked_at > NOW() - INTERVAL '7 days'
-GROUP BY reject_reason ORDER BY blocked_cnt DESC;
-```
-
-## 七、六个高频坑与拦截故障复盘
-
-无密钥验签上线后，我们先后遇到六次典型事故，其中两次直接影响了业务发布窗口。下面把每个坑的现场表现、真实根因和处置手段全部列清。
-
-| 高频坑 | 现场表现 | 真实根因 | 落地修复方案 |
-| --- | --- | --- | --- |
-| 只签 Tag 未锁摘要 | 重推镜像后验签通过但代码不对 | 签名绑定旧摘要，拉取解析新摘要 | 强制 `mutateDigest` 且流水线按 Digest 签名 |
-| OIDC 主体正则过宽 | Fork 仓库恶意 PR 也能通过验签 | 正则写 `.*` 或只匹配组织前缀 | 精确匹配 branch/tag 与 workflow 文件路径 |
-| 节点无法访问 Rekor | Pod 创建大面积超时报 `context deadline exceeded` | 外网被防火墙封禁且 Webhook 超时 10s | 私有部署 Sigstore 并设置 `rekorCheckpointTTL` |
-| 多架构清单漏验子层 | arm64 节点拉镜像验签失败，amd64 正常 | 只对单架构子清单签名未签 manifest list | 统一以 OCI Index 顶层摘要签发 |
-| 重跑覆盖同一 Tag | 重试流水线后旧签名附件冲突被拒 | 同 tag 指向新摘要但旧 `.sig` 残留 | 每次构建用 commit SHA 独立 tag 并清理旧附签 |
-| TUF 根过期失真 | `cosign verify` 报 `failed to update TUF root` | 离线容器未预置最新根元数据 | 镜像构建时烘焙根文件并配内网 TUF 镜像 |
-
-排障时先看三层：先用 `cosign tree` 确认签名和证明到底挂到了哪个 Digest 上，再跑 `cosign verify --verbose` 看实际解析出的 OIDC Issuer 与 Subject 字符串是否带末尾斜杠或额外前缀，最后核对 API Server 事件与 Webhook 日志里的拒绝详情。
+假设发布工作流已在可信步骤中对目标镜像生成 CycloneDX JSON 清单，路径为 `sbom.cdx.json`。下例第一条命令属于具备签名权限的作业，后续命令属于只读验证端，变量沿用前述完整引用和身份配置。
 
 ```bash
-# 查看镜像绑定的签名与 SBOM 证明
-cosign tree harbor.example.com/pay/pay-api@sha256:9f2a...
-# 打印详细证书声明定位正则不匹配
-cosign verify --verbose \
-  --certificate-identity-regexp 'github.com/acme' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  harbor.example.com/pay/pay-api@sha256:9f2a...
+# 签名作业：REF 取自推送结果
+cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$REF"
+
+# 验证作业：REF 取自批准记录
+set -euo pipefail
+cosign verify-attestation --type cyclonedx \
+  --certificate-identity "$identity" \
+  --certificate-oidc-issuer "$issuer" "$REF" |
+  jq -es --arg digest "${REF##*@sha256:}" '
+    map(.payload | @base64d | fromjson)
+    | map(select(any(.subject[]?; .digest.sha256 == $digest)))
+    | map(.predicate | select(.bomFormat == "CycloneDX"))
+    | map(.components | select(type == "array") | length)
+    | if length == 0 then error("missing component list") else . end'
 ```
 
-经验里最耗时的是「多架构清单漏验子层」和「TUF 根过期」。前者在 x86 测试环境几乎不会暴露，直到夜间批量拉起 arm64 计算节点才集体报错，必须在预发保留一套多架构构建矩阵覆盖测试。
+这里按 Cosign 2.x 输出的多个 JSON 信封分别解码载荷。`jq -s` 收集输入对象后逐项处理，避免把多条 Base64 文本直接拼接。输出数组中的每个数字对应一份匹配声明的顶层组件数量。
 
-## 八、上线前检查清单与验收规范
+假设输出为 `[12, 15]`，只能推断存在两份符合筛选条件的清单。两份清单可能描述同一批组件，计数既不能直接相加，也不能通过选择较大值确定哪份更新。版本选择还需结合生成工具和受信任的构建记录。
 
-为了让验签准入既能防住真实篡改攻击，又不至于在凌晨发布窗口把运维团队卡死，我们沉淀了一份覆盖流水线、集群准入和离线环境的验收清单。
+### 组件与漏洞的对应关系
 
-| 检查维度 | 检查项 | 验收标准 | 验证方式 |
+组件数量不是漏洞数量。扫描器通常还需要软件包生态、发行版、版本和修订号等信息，才能与漏洞数据库中的受影响范围匹配。缺失版本的组件应归类为无法判定，而非自动归入无漏洞集合。
+
+同一份清单在不同日期可能对应不同结论。若发布规则要求扫描结果在有效期内，审计记录需要保留扫描时间、数据库快照、策略版本和例外到期时间。数据库更新后可以重算风险，不必改变原镜像摘要。
+
+多平台镜像还存在清单覆盖范围问题。假设索引中的两个平台使用不同基础系统，仅扫描其中一个平台得到的依赖集合不能代表另一个平台。核验时应将允许运行的平台逐项映射到子清单和对应的物料证明。
+
+### 来源证明的字段选择
+
+以 SLSA Provenance v1 为例，先核对声明的 `predicateType`，再从 `predicate.runDetails.builder.id` 读取构建器标识。构建类型由 `predicate.buildDefinition.buildType` 描述，决定相关参数应如何解释。
+
+源码提交可能记录在 `resolvedDependencies` 的某个条目中。验证逻辑应先按规范化仓库地址定位依赖，再核对该条目的提交摘要。任意依赖中出现目标提交号，不等于主源码仓库采用了该提交。
+
+构建器标识本身也是声明内容。若任意作业都能填写该字段并用受信身份签署，字符串相等并不能证明隔离构建确实发生。授权规则需要约束证明签发方与构建器之间的对应关系。
+
+前述 Kyverno 示例只验证镜像签名，不自动执行这些证明检查。若证明属于强制条件，应在发布流程或独立准入规则中明确拒绝证明缺失、格式不支持和字段不匹配的请求，并分别记录原因。
+
+## 六、跨仓库复制与隔离环境的信任材料
+
+### 签名制品的定位方式
+
+传统 Cosign 镜像签名通常使用从目标摘要派生的 `.sig` 标签，证明则常用 `.att` 标签。移动业务标签不会自动移动这些关联对象。按最近推送标签数量清理仓库时，仍在使用的签名可能被单独删除。
+
+使用 OCI 引用关系的客户端可以通过 Referrers 接口发现关联制品，但仓库支持该接口不意味着既有签名自动改用新格式。签名端、复制工具和验证端必须对存储与发现方式有共同支持。
+
+复制验证可以拆成两个独立判断。先比较源站与目标站的清单摘要，再使用目标站完整引用和预期身份执行验签。前者相同而后者失败时，优先核对附件复制范围、读取凭据和客户端发现方式。
+
+若复制过程转换了清单格式，目标摘要可能已经变化。即使解压后的文件系统接近，原签名也不能直接证明新清单。需要保留转换前后的对象映射，并按新制品的审批要求重新生成相应证据。
+
+### 断网验证的必要输入
+
+隔离网络中的签发与验证是两个问题。签发需要可用的身份提供方、证书服务和相应日志服务。只验证已签制品时，则可能利用预先分发的证书链、签名、日志证据和受信根完成本地核验。
+
+离线验证仍需取得目标清单和签名对象。禁止访问外部透明日志与禁止访问任何镜像仓库并不等价。如果镜像引用仍指向无法访问的外部地址，预置证书根不能解决清单读取失败。
+
+在隔离测试中可先允许访问内网镜像仓库，限制外部网络，再用空的业务验证缓存检查一份已知合法样本。随后移除测试输入中的必要时间证据，确认缺少可信证据时验证器不会把单纯的公钥验签当作完整结果。
+
+信任根分发需要独立的初始信任来源。采用 TUF 更新时，要检查元数据签名、版本和过期时间，并保留根轮换需要的中间版本。仅复制某次运行生成的缓存目录，无法保证后续更新路径完整。
+
+### 身份失信后的处理
+
+若某条工作流不再具备签名授权，停止颁发新令牌只能限制后续签名。历史制品仍可能满足原有身份条件，需要调整验证策略，并根据受影响的构建记录确定需要拒绝的摘要范围。
+
+删除仓库签名不等于全局吊销。其他仓库、离线交付包或缓存可能保留有效副本。要求立即停止部署某个摘要时，拒绝规则必须优先于历史成功缓存，并同步覆盖所有允许的镜像来源。
+
+准入规则变更通常不会终止已经运行的容器。存量核查应分别列出当前运行的 Pod、控制器模板和可回滚版本，标记受影响对象，再决定替换顺序。否则下一次扩容仍可能读取旧模板并遭到拒绝。
+
+## 七、准入延迟的估算与失败分类
+
+### 从请求量估算验证负载
+
+假设每分钟创建 600 个 Pod，每个 Pod 包含两个不同的匹配镜像，每个镜像执行一次验证，验证结果缓存命中率为 75%。忽略重试和请求合并时，每秒需要执行 `600 ÷ 60 × 2 × 0.25 = 5` 次未命中验证。
+
+若每次未命中验证平均占用 0.4 秒，稳定负载下平均在途验证数约为 `5 × 0.4 = 2`。这不是最大并发数，也不代表每次请求只访问仓库一次。一次验证可能包含取清单、取签名和验证证明等多个操作。
+
+若缓存失效而其他假设不变，未命中验证速率将升至每秒 20 次，平均在途数变为 8。批量扩容还可能使请求集中在短时间内，因此容量测试需要分别记录冷启动和稳定运行时的延迟分布。
+
+### 缓存与失败处理边界
+
+缓存命中前仍需确认当前请求对应的摘要。仅以标签为键会在标签移动后复用旧结论。若授权规则依赖仓库、命名空间、策略版本或信任根版本，这些条件也必须进入缓存键或触发整体失效。
+
+假设某项批准仅有效至 15:00，验证结果在 14:58 写入，默认缓存期限为十分钟。即使策略不变，该批准对应的允许结果也不能沿用到 15:08。有效期限应受最早到期的授权条件约束。
+
+Kubernetes Webhook 的 `failurePolicy` 处理调用出错或超时等情况，策略的 `Enforce` 处理规则不满足的情况。有效的拒绝响应不会因为调用失败策略设为 `Ignore` 就变成允许响应。
+
+配置 `Fail` 时，匹配请求可能因验证服务不可用而中断。超时预算应依据实际请求链路确定，并检查副本分布、服务端点和依赖恢复顺序。单纯增大超时可能让更多请求同时等待，反而延长恢复时间。
+
+### 按失败阶段定位原因
+
+排查起点是失败请求使用的完整引用，而非当前业务标签。标签可能已经移动，重新解析得到的新摘要只代表查询时刻。若请求没有完成解析，审计记录应保留原始引用，允许摘要字段为空。
+
+| 观察结果 | 首先核对的证据 | 可区分的原因 |
+| --- | --- | --- |
+| 能查到清单但找不到签名 | 目标摘要、附件位置和读取权限 | 未签署、复制遗漏或附件不可见 |
+| 证书链有效但身份不符 | 工作流路径、分支引用和颁发者 | 工作流改名或授权范围错误 |
+| 发布端通过而准入端失败 | 两端的凭据、信任根和策略版本 | 环境差异或引用被改写 |
+| 控制器已保存但没有新 Pod | ReplicaSet 事件及准入拒绝响应 | Pod 创建受阻或控制器未发起创建 |
+| Pod 已保存但拉取失败 | 节点事件、平台和拉取凭据 | 缺少可用平台或节点无读取权限 |
+
+审计统计应区分策略拒绝、依赖故障和请求未匹配。一次发布可能触发多次控制器重试，按请求标识计数反映准入压力，按发布标识和摘要去重才接近受影响的发布数量。
+
+## 八、用对照样本验收发布与准入规则
+
+### 设计单变量测试样本
+
+准备可读取的测试仓库和相互独立的清单摘要。除专门测试多签名的用例外，每份清单只保留目标用例所需的签名。给已有合法签名的摘要追加一个不受信签名，不能构造仅含错误身份的样本。
+
+所有样本均应先确认清单存在且验证账号能够读取。若未签名样本恰好也无法访问仓库，即使请求被拒绝，仍无法证明缺失签名这一条件确实生效。
+
+| 测试输入 | 发布端预期 | 示例准入策略预期 | 验收依据 |
 | --- | --- | --- | --- |
-| 流水线签名 | 摘要签名与证明归档 | 仅按 Digest 签发，SBOM 同步实操 | 查看仓库 Referrers 列表确认 |
-| 身份策略 | OIDC 主体与证书匹配 | 最小权限正则，拒绝通配符 | 构造非法分支签名测试必须被拒 |
-| 准入强制 | 自动替换摘要 | 开启 `mutateDigest` 与 `verifyDigest` | 尝试提交浮动 Tag 确认被改写 |
-| 故障兜底 | Rekor 断连保护 | 私有部署或缓存生效，Webhook 超时 <=5s | 断网演练确认已有摘要可续扩 |
-| 审计留痕 | 拒绝记录入库 | 含集群、镜像、原因、时间戳四要素 | 抽样查询近 24 小时拦截报表 |
-| 灰度推进 | 存量镜像清理 | 审计模式 3 天内清零未签业务 | 切换 `Enforce` 前导出零告警报告 |
+| 已批准且由指定工作流签名 | 通过 | 通过 | 返回引用的摘要等于审批值 |
+| 已批准但没有签名 | 验签失败 | 拒绝 | 失败原因指向缺少有效签名 |
+| 已批准但只有其他分支签名 | 身份校验失败 | 拒绝 | 证书身份不符合规则 |
+| 签名有效但未获本次批准 | 引用比较失败 | 单独验签可通过 | 发布端未提交部署请求 |
+| 不在选择范围内的仓库 | 仓库比较失败 | 本规则不处理 | 独立来源限制是否生效 |
 
-落地这套方案之后，我们的生产集群已经连续十个月保持「未签名镜像零准入」，其间还真拦下过一次误操作推送的不合规范测试镜像。关键不是多装几个安全插件，而是把签名绑定到不可变 Digest、把 OIDC 主体收窄到具体工作流，并预留好断网降级与排障命令，让安全门禁真正可运维。
+发布端已拒绝的样本不会自然进入集群。测试准入规则时，应在隔离命名空间单独进行服务端试运行，分别保存两处结果。否则无法判断阻断来自发布脚本还是集群策略。
+
+### 审计转强制的判定条件
+
+审计阶段需要把预期受保护的镜像集合与实际匹配记录逐项比较。假设清单包含 30 个不同的仓库与摘要组合，策略只匹配 24 个，即使没有失败记录，也只能确认覆盖率为 `24 ÷ 30 = 80%`。
+
+其余六个组合应区分尚未触发新请求、选择器未覆盖以及明确豁免三类。关闭后台扫描时，长期运行且未更新的对象可能从未经过新规则。单看一段时间内的拒绝次数无法识别这些遗漏。
+
+切换到强制模式前，还需验证一次回滚：从历史批准记录取出原摘要，确认清单、平台子清单和签名材料仍可读取，再按当前身份策略执行预检。可拉取但无法通过现行授权的旧版本不属于可用回滚目标。
+
+最终验收以同一次发布的证据能否对应为准：构建记录给出目标摘要，签名证明指定身份签署了该摘要，审批记录允许目标环境使用该版本，准入返回的 Pod 引用仍绑定同一对象。多平台部署还需保留从索引到节点所选清单的映射。

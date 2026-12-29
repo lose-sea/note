@@ -1,393 +1,447 @@
 # FastAPI 蓝绿发布与流量摘除实战：就绪探针与在途请求排空
 
-> 去年冬天一次凌晨发布，Kubernetes 显示新 Pod 全部 Ready，可蓝绿切换后 30 秒内网关仍吐出 412 条 502，监控大盘一片飘红。
-> 排查了整整两小时才定位：问题不在业务代码，而在“Ready”与“可接收流量”之间被忽略的三个时间窗口。
-> 这次事故之后我把 FastAPI 服务的排空链路彻底重做了一遍，下文是完整的复盘、设计与压测数据。
+蓝绿发布中，旧版本最后一条访问日志出现在切流之后，能否据此判定路由切换失败？关键在于日志记录的是请求开始时间还是结束时间。一个切流前进入旧版本的慢请求，完全可能在新版本已经处理多批请求后才返回。
 
-## 一、故障复盘：零停机究竟断在哪
+**流量摘除限制新请求的去向，在途排空保护已经接收的工作。** 判断旧实例能否退出，需要分别检查入口路由、应用中的活动任务和响应是否完整送达。单看 Kubernetes 的 Ready 条件无法回答这三个问题。
 
-### 1.1 一次凌晨两点的发布事故
+以下以订单查询服务为例，采用两个固定的 Service、一个 Nginx 入口和每个 Pod 一个 Uvicorn 进程。配置中的时间和容量都是演算参数，验证方法以隔离环境中的可控请求为准。
 
-那天凌晨两点我们上线订单聚合服务 v2.18。旧版本 12 个 Pod 跑在 `blue` 池，新版本 12 个 Pod 在 `green` 池预热，Pod 内均配置了 `/healthz` 就绪探针。
+## 一、区分路由生效与请求完成
 
-Kubernetes 报 12/12 Ready，我让运维把 Service 的 selector 从 `slot=blue` 切到 `slot=green`。切完不到 10 秒，网关错误率从 0.02% 陡升到 1.8%，一直持续了约 34 秒才回落。
+### 两个请求的时间线
 
-事后统计，切流瞬间旧版本仍有 1,260 条请求处于处理中，其中 412 条返回 502，631 条被客户端重试，217 条直接超时。根因是旧 Pod 在 selector 切换后立刻进入 Terminating，收到 SIGTERM 后 uvicorn 直接退出。
+假设网关在第 0 秒开始加载新配置。请求 A 在第 −2 秒进入蓝池，执行耗时 8 秒；请求 B 在第 1 秒进入仍使用旧配置的网关进程，耗时 100 毫秒。两个请求最终都由蓝池返回成功响应。
 
-### 1.2 连接重置与半开请求
+按完成时间排序，最先出现的是第 1.1 秒结束的 B，最后出现的是第 6 秒结束的 A。若只按最后一条日志计算传播时间，结果会把 A 的剩余执行时间算进路由更新过程。
 
-我翻看当时的 access log 和内核计数，问题分成三类。第一类是旧 Pod 收到 SIGTERM 时，进程内还有 37 个正在跑的异步任务，uvicorn 默认 `timeout_graceful_shutdown=0`，相当于直接强杀。
+反过来，若只检查第 2 秒的活动请求数，快请求 B 已经结束，也无法判断切流后是否还有新增流量。入口需要记录请求分派事件，后端需要记录请求进入和退出事件，并通过请求标识关联。
 
-第二类是 kube-proxy 的 iptables 规则更新有延迟。Service 的 endpoint 变更传播到每个节点，实测在 8～15 秒之间，这段时间新连接仍会被 DNAT 到已经停止监听的旧 Pod。
+| 观测点 | 能够确认的事实 | 仍需核对的内容 |
+|---|---|---|
+| 发布控制端 | 新路由已提交 | 每个网关实例是否加载成功 |
+| 网关选择上游 | 某次尝试选中了哪个池 | 请求是否抵达应用 |
+| ASGI 调用开始 | 某个进程已接收请求 | 连接何时建立、是否经过重试 |
+| ASGI 调用结束 | 应用协程已返回或异常退出 | 客户端是否收齐响应体 |
+| 客户端校验通过 | 本次调用收到预期数据 | 写操作是否只生效一次 |
 
-第三类是 Nginx 到后端的长连接。Nginx 开启了 `keepalive 64`，切换前建立的空闲连接不会因为 Service 变更而断开，继续打到旧 IP 上，直到连接池里的连接被逐条淘汰。
+### 新连接与旧连接
 
-三类问题叠加，才有了那 34 秒的错误风暴。真正意义上的“零停机”，必须同时解决进程退出、规则传播与长连接复用这三段窗口。
+普通 ClusterIP Service 的后端选择通常发生在连接建立时。以基于连接跟踪的转发为例，首个数据包确定目标 Pod，后续数据包沿用该映射。更新端点列表不会把已建立的 TCP 连接迁移到另一个 Pod。
 
-当天排查时我们还用 `ss -tan state established` 抽样了旧 Pod 的连接状态，发现大量处于 `CLOSE_WAIT` 的半开连接，说明对端已经不再发数据，但旧进程没有主动关闭，这也是必须把进程排空与连接清理拆开处理的原因。
+HTTP/1.1 可以在同一连接上依次发送多个请求。即使节点转发表已更新，代理仍可能通过先前连到蓝池的套接字发送请求。只统计新建连接数，会漏掉这一类流量。
 
-| 故障类型 | 触发时机 | 观测现象 | 本次占比 | 根因一句话 |
-|---|---|---|---|---|
-| 在途请求被强杀 | 旧 Pod 收到 SIGTERM | 502 突增、日志无 Access 记录 | 33% | uvicorn 优雅退出超时为 0 |
-| iptables 规则滞后 | Service selector 切换后 | 请求打到已下线 IP | 42% | 节点规则同步存在秒级延迟 |
-| Keepalive 残余连接 | 切流后 15 秒内 | 间歇性 connection reset | 25% | Nginx 复用旧空闲连接 |
+另一个方向也成立：代理保留的空闲连接并不等于仍有业务执行。把连接数归零作为缩容的唯一条件，会让退出时间取决于空闲超时，甚至被持续运行的探针干扰。
 
-## 二、蓝绿拓扑与流量切换时序设计
+排查时应区分 TCP 状态。`ESTABLISHED` 只表示连接已建立；`CLOSE_WAIT` 表示本端已收到对端的关闭通知，正在等待本地关闭。两者都不能直接说明某笔订单查询是否执行完毕。
 
-### 2.1 蓝绿资源池与双版本隔离
+## 二、固定服务选择器与蓝绿路由
 
-我最终采用双 Deployment 加双 Service 的蓝绿结构。每个池子固定 12 个副本，`blue` 与 `green` 各自拥有独立 Service、独立 HPA，互不共享连接池。
+### 蓝绿池的隔离边界
 
-双池同时在线意味着资源成本翻倍，但换来两个好处：第一，新版本可以先在 `green` 跑满 5 分钟真实探活与预热；第二，出问题时回切只需要改一次权重，耗时不超过 2 秒。
+蓝池和绿池分别使用独立的 Deployment。两个 Service 都选择 `app=orders`，再分别限定 `slot=blue` 和 `slot=green`。不同版本的 Pod 不共享槽位标签，入口通过选择 Service 决定请求去向。
 
-对象存储与数据库不做双写隔离，只在缓存 key 上加版本前缀。这一点必须提前确认，否则蓝绿同时处理流量时缓存互相污染，比短暂停机更难排查。
+在这种结构中，切流不修改 Service 的选择器，也不会自动删除蓝池 Pod。若改用单个 Service 切换选择器，传播路径将包括 EndpointSlice 更新和节点转发表变更，不能直接套用双服务的观测时间。
 
-### 2.2 切流窗口的状态机约束
-
-切流不是“一刀切”，而是一个有严格先后顺序的状态机。我把它抽象为六个阶段：预热、就绪确认、新池挂钩、旧池摘流、旧池排空、旧池销毁。
+保留蓝池的价值在于切换后仍有可用的回退目标。若路由刚改变就让所有蓝池实例报告未就绪，即使进程仍在运行，恢复旧路由也可能找不到可用端点。
 
 ```mermaid
 sequenceDiagram
-    participant G as 网关 Nginx
-    participant S as Service/Endpoints
-    participant B as 旧版本 Blue
-    participant N as 新版本 Green
-    N->>N: 预热并打开 readiness
-    G->>N: 小流量灰度 5%
-    S->>S: 更新 selector 指向 green
-    loop 每 2 秒探测一次
-        S->>B: 标记 ready=false
-        S->>N: 标记 ready=true
+    participant C as 发布控制端
+    participant G as 网关
+    participant B as 蓝池
+    participant N as 绿池
+    C->>N: 检查就绪副本与业务响应
+    C->>G: 将新请求目标改为绿池
+    G->>N: 分派新请求
+    B-->>G: 返回切流前已接收的响应
+    C->>G: 核对各实例路由版本
+    C->>B: 核对新增请求和在途任务
+    alt 绿池通过验证且回退观察期结束
+        C->>B: 发起缩容并进入终止流程
+    else 验证失败且蓝池可用
+        C->>G: 恢复蓝池路由
     end
-    G->>B: 停止新建连接
-    B->>B: 等待在途请求排空 45s
-    B->>B: 关闭监听并退出进程
 ```
 
-状态机里最关键的约束是“先摘就绪、后切流量”。只有当旧池已经不再接收新连接，并且剩余连接数降到阈值以下，才允许销毁实例。
+图中的检查分两轮。第一轮发生在绿池承接流量之前，检查启动状态和实际业务路径。第二轮发生在蓝池缩容之前，检查所有入口已切换、蓝池不再新增业务以及绿池能否维持服务质量。
 
-如果顺序反过来，旧池已经进入销毁流程但 DNS 或 iptables 还没更新，就会直接重现那 34 秒的错误风暴。
+### 共享依赖的容量计算
 
-为了保证每一步都可回退，我们给状态机加了显式阶段字段，只有上一阶段的观测指标达标，闸门脚本才允许进入下一阶段，避免值班同学凭经验手动跳过检查。
+假设每个池有 6 个 Pod，每个进程的数据库连接池最大为 12 条，且不允许额外溢出。两个池同时在线时，订单服务的连接上限为 `2 × 6 × 12 = 144` 条，并非单池运行时的 72 条。
 
-## 三、就绪探针的生命周期与陷阱
+若数据库最多容纳 160 条连接，另有 30 条需要留给其他服务及维护操作，则订单服务可用额度只有 130 条。连接按需建立时，预热检查可能通过，两个版本并发访问数据库时仍可能超过配额。
 
-### 3.1 存活探针与就绪探针差异
+一种调整方法是把每个池中每个进程的上限降至 10 条，总上限变为 120 条。代价是单池全量服务时只有 60 条连接，需要重新测量连接获取等待时间，不能仅按总量判断容量充足。
 
-很多团队把 liveness 和 readiness 混为一谈。liveness 失败会杀掉并重启容器，readiness 失败只会把 Pod 从 Endpoints 里摘掉，不会重启。
+若部署改为每个 Pod 多个独立工作进程，连接池通常也会按进程创建。容量估算还需计入扩容上限、滚动更新期间的额外副本，以及已经进入终止阶段但尚未释放资源的进程。
 
-FastAPI 启动时要预加载模型、预热连接池、编译模板，耗时往往在 8～20 秒。我最初三者共用一个 `/healthz`，结果新 Pod 在预热阶段就反复被 liveness 判死，进入 CrashLoopBackOff。
+### 数据格式与回退条件
 
-正确的做法是拆成三个端点：`/livez` 只返回进程存活；`/readyz` 检查依赖与预热状态；`/startupz` 只在启动阶段返回 200，启动完成后一直放行不再阻塞。
+蓝绿池共享数据库时，版本共存的主要约束是读写兼容性。假设绿池把订单状态从字符串改为整数，直接覆盖旧字段会使仍在处理请求的蓝池无法解析新记录，恢复路由也无法恢复数据格式。
 
-| 探针类型 | 失败后果 | 建议周期 | 失败阈值 | 必须检查项 |
-|---|---|---|---|---|
-| startupProbe | 暂缓判定 | 3s | 15 次 | 模型与依赖预加载 |
-| readinessProbe | 从流量中摘除 | 2s | 2 次 | 预热完成、未 draining |
-| livenessProbe | 重启容器 | 10s | 3 次 | 事件循环可响应 |
+可先增加新字段并保留原字段，在同一事务中维护两种表示。回填历史数据时应防止旧值覆盖并发更新，例如只更新新字段仍为空且记录版本未变化的行，再核对遗漏记录。
 
-```yaml
-readinessProbe:
-  httpGet: { path: /readyz, port: 8000 }
-  periodSeconds: 2
-  timeoutSeconds: 1
-  failureThreshold: 2
-  successThreshold: 1
-livenessProbe:
-  httpGet: { path: /livez, port: 8000 }
-  periodSeconds: 10
-  timeoutSeconds: 2
-  failureThreshold: 3
-startupProbe:
-  httpGet: { path: /startupz, port: 8000 }
-  periodSeconds: 3
-  failureThreshold: 15
-lifecycle:
-  preStop:
-    exec:
-      command: ["sh", "-c", "sleep 12"]
-terminationGracePeriodSeconds: 60
-```
+如果旧版本只能写原字段，新版本读取时还需处理新字段过期的问题。过渡期可继续以原字段为准，待所有写入方完成迁移并通过一致性检查后，再切换读取来源。
 
-这里有两个参数取舍。`readinessProbe.periodSeconds` 设 2 秒、`failureThreshold` 设 2，意味着最坏情况下 4 秒内摘掉就绪；如果继续用默认的 10 秒一次、3 次失败，摘流要拖到 30 秒，切流瞬间会多打很多请求给旧 Pod。
+缓存键加版本前缀可以隔离序列化格式，却不能自动同步失效事件。同一订单被修改后，两个池仍可能读取不同的缓存副本。回退测试应包括绿池写入、蓝池读取以及缓存命中和未命中两条路径。
 
-### 3.2 预停止钩子的真实作用
+## 三、将启动和就绪状态落实到探针
 
-`preStop` 里的 `sleep 12` 看起来像“土办法”，实际上是给 kube-proxy 更新 iptables 规则留出的缓冲窗口。
+### 三类探针的分工
 
-Pod 进入 Terminating 时，Kubernetes 会先摘掉 Endpoints 中的该 IP，再执行 preStop，等 preStop 结束后才向进程发送 SIGTERM。12 秒覆盖了我们在 3 个可用区测到的规则传播 P99（实测 10.8 秒）。
+启动探针用于判断容器是否完成初始化。配置了启动探针后，存活和就绪探针要等启动探针成功才开始工作。启动探针连续失败达到阈值会触发容器终止，后续行为受重启策略约束。
 
-`sleep` 期间 `readinessProbe` 会因 Pod 进入 Terminating 返回失败，因此新流量不会再进来，而已经落到旧 Pod 的早期请求可以在这里被正常处理完。
+存活探针判断本地服务是否仍能响应。若把共享数据库故障直接映射成存活失败，多个实例可能同时重启，在数据库恢复时集中重建连接，增加恢复阶段的负载。
 
-注意，preStop 是串行阻塞在探针与 SIGTERM 之间的时间，它计入 `terminationGracePeriodSeconds`。如果 preStop 设 30 秒且 grace 只有 30 秒，进程就永远收不到 SIGTERM，这是另一个常见致命配置。
+就绪探针回答当前实例是否适合接收普通业务请求。失败会影响 Pod 的就绪条件和常规服务端点选择，不会单独引起容器重启，也不会关闭既有连接。
 
-另外，`preStop` 的 `sleep` 之后可以再接一小段健康检查脚本，把新连接拒掉但保留已有连接的处理能力。我们曾把 `sleep` 改成忙等，结果反而占满了事件循环，后来统一改用子进程休眠，避免影响 Worker 处理在途请求。
+| 探针 | 示例路径 | 成功条件 | 失败时的检查重点 |
+|---|---|---|---|
+| startupProbe | `/startupz` | 初始化已完成 | 启动日志、资源下载与预热耗时 |
+| livenessProbe | `/livez` | 本地事件循环能响应 | 阻塞调用、线程竞争与资源耗尽 |
+| readinessProbe | `/readyz` | 已启动且未进入摘流状态 | 摘流标志、必要依赖与端点条件 |
 
-## 四、分层优雅排空机制的设计实现
+### 最小可运行应用
 
-### 4.1 进程内在途请求计数
-
-要让应用层主动排空，必须能精确知道“还有多少请求没处理完”。我在 FastAPI 里用 ASGI 中间件维护一个引用计数，同时在 `/readyz` 里暴露这个数字。
-
-计数器进入 `acquire` 时加 1，请求结束（包括异常）时在 `finally` 减 1。为了避免请求挂死导致永远排不空，我给单个请求加了 30 秒硬超时。
-
-当收到 SIGTERM 时，应用先把 `draining=True`，`/readyz` 立刻返回 503，随后等待计数器归零或达到最大等待时间，再优雅关闭服务器。
-
-为此我们还专门约定 `/readyz` 的返回体结构，把在途计数、排空标志和就绪原因一起暴露出来，这样不仅 Kubernetes 探针能判断状态，值班同学也能直接用 `curl` 看清到底是哪个依赖没就绪，而不必翻容器日志。
-
-```json
-{
-  "status": "draining",
-  "ready": false,
-  "inflight": 17,
-  "draining": true,
-  "checks": {
-    "db_pool": "ok",
-    "redis": "ok",
-    "warmup": "done"
-  }
-}
-```
+下面的 FastAPI 示例分为三个连续片段，放在同一模块中，按顺序组成 `main:app`。假设容器内的 `/tmp` 可写，且摘流标志文件只用于当前单进程实例。启动时清理旧标志，避免容器重启后沿用历史状态。
 
 ```python
 import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from fastapi import FastAPI, Response
 
-class DrainMiddleware:
-    def __init__(self, app, deadline=45.0):
-        self.app, self.deadline, self.inflight = app, deadline, 0
-        self.draining = False
+marker = Path('/tmp/orders.draining')
 
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            return await self.app(scope, receive, send)
-        if self.draining:
-            await send({"type": "http.response.start", "status": 503})
-            await send({"type": "http.response.body", "body": b"draining"})
-            return
-        self.inflight += 1
-        try:
-            await asyncio.wait_for(self.app(scope, receive, send), self.deadline)
-        finally:
-            self.inflight -= 1
+@asynccontextmanager
+async def lifespan(app):
+    marker.unlink(missing_ok=True)
+    app.state.inflight = 0
+    app.state.started = True
+    try:
+        yield
+    finally:
+        app.state.started = False
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get('/livez')
+async def live():
+    return Response(status_code=200)
+
+@app.get('/startupz')
+async def startup():
+    return Response(status_code=200 if app.state.started else 503)
 ```
 
-### 4.2 ASGI 中间件与信号接管
+示例没有外部依赖，因此初始化只设置本地状态。实际服务可在标记启动完成前建立必要的资源并校验配置。若初始化失败，应释放已经成功创建的资源，并让启动异常传递给服务器。
 
-uvicorn 本身支持 `--timeout-graceful-shutdown`，但它只负责停止接收新连接，不会把应用层的 `draining` 状态同步给 readiness 探针。
-
-我通过 lifespan 获取中间件实例，并注册 `SIGTERM` 处理器。收到信号后依次执行：标记 draining、等待 in-flight 归零、关闭数据库连接池、关闭 Redis 连接、退出进程。
-
-等待归零的逻辑单独封装成短方法，每 0.2 秒检查一次计数，既不会空转占满 CPU，也能在最长等待时间到达时及时返回失败，交给上层记录告警。
+在正常启用 ASGI lifespan 的 Uvicorn 中，应用启动完成之前可能尚未开始提供 HTTP 服务。启动探针可能遇到连接失败，而非收到应用生成的 503。两种结果都表示本次探测未成功。
 
 ```python
-async def wait_drained(self):
-    self.draining = True
-    end = time.monotonic() + self.deadline
-    while self.inflight > 0 and time.monotonic() < end:
-        await asyncio.sleep(0.2)
-    return self.inflight == 0
+@app.get('/readyz')
+async def ready():
+    accepting = app.state.started and not marker.exists()
+    return Response(status_code=200 if accepting else 503)
+
+@app.get('/api/orders')
+async def orders():
+    return {'items': []}
+
+@app.get('/api/slow')
+async def slow():
+    await asyncio.sleep(8)
+    return {'complete': True}
 ```
 
-每次排空都会把耗时与残余连接数打到日志里，方便每次发布后对比。我们线上 95 分位排空耗时稳定在 1.8 秒，剩下 4% 左右的长尾请求（导出报表、大分页查询）会接近 20 秒。
+慢接口只用于隔离环境中的排空测试。固定等待 8 秒便于安排请求与终止事件的相对位置，异步休眠不会独占事件循环。该接口不能模拟数据库锁竞争、处理器饱和或大响应传输。
 
-日志里还会同时打印当前槽位、Pod 名称和最后一次请求的 Trace-Id，这样即使某次切换出现零星 503，也能把请求和具体实例对应起来，快速判断问题出在网关权重还是应用排空。
+摘流标志只改变就绪探针的返回码，不在业务入口统一拒绝请求。这样可以继续处理路由尚未收敛时到达的请求。若业务要求严格禁止新写入，则需要额外的写入准入机制，并定义拒绝后的重试语义。
 
-如果排空超过 35 秒仍未归零，进程会记录一条 WARN 并主动断开剩余连接，避免拖过 `terminationGracePeriodSeconds` 导致被 SIGKILL 强杀。
+### 探测周期与传播时间
 
-之所以保留这 10 秒缓冲，是因为 `terminationGracePeriodSeconds` 到期后内核会直接发送 SIGKILL，连接来不及走正常四次挥手，客户端很可能看到 reset。给进程留出提前退场的余地，比卡着最后期限硬撑更安全。
+假设就绪检查每 2 秒执行一次，连续失败 2 次判定未就绪。若检查时刻固定在第 0、2、4 秒，应用在第 0.1 秒进入摘流状态，那么第 2 秒首次失败，第 4 秒达到阈值，间隔约 3.9 秒。
 
-## 五、网关与负载均衡层的摘流配合
+若状态变化发生在第 1.9 秒，达到阈值的时刻仍为第 4 秒，间隔变为约 2.1 秒。上述计算忽略了探测耗时和调度偏差，更未包含状态上报、控制器同步及数据平面更新的时间。
 
-### 5.1 Nginx 上游权重与摘流
+因此，探针周期乘以失败阈值只能用于估算特定假设下的探测时间。验证实际摘流效果时，应另行观察端点条件变化和各入口最后一次向旧实例分派请求的时刻。
 
-Pod 层面排空只解决了容器生命周期，入口网关必须同步摘流。我们在 Nginx 层用 Lua 对上游做动态权重控制，通过共享字典维护节点状态，支持权重从 100 平滑降到 0。
+## 四、用应用调用边界统计在途请求
 
-切流时先执行 `dry` 标记，让节点在健康检查维度先失败，等连续 3 次失败（约 6 秒）后 Nginx 不再分配新请求，再把权重归零。
+### 计数器的生命周期
 
-动态权重保存在 `lua_shared_dict` 中，网关管理接口只修改共享字典里的数值，不直接重载 Nginx 配置。这样既能做到秒级生效，又避免频繁 reload 导致工作进程抖动和长连接被意外切断。
+第三个片段使用纯 ASGI 中间件，只统计 `/api/` 下的 HTTP 请求。探针访问不经过业务计数路径，避免每次抓取指标或检查就绪状态时都引入新的在途请求。
 
-```lua
-local dict = ngx.shared.upstream_weights
-local peer = ngx.var.upstream_addr or "unknown"
-local dry = dict:get("dry:" .. peer)
-local weight = dict:get("w:" .. peer) or 100
-if dry == 1 then
-    ngx.status = 503
-    ngx.say("draining")
-    return ngx.exit(503)
-end
-ngx.var.proxy_weight = tostring(weight)
+```python
+class CountRequests:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or not scope['path'].startswith('/api/'):
+            return await self.app(scope, receive, send)
+        state = scope['app'].state
+        state.inflight += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            state.inflight -= 1
+
+app.add_middleware(CountRequests)
+
+@app.get('/internal/activity')
+async def activity():
+    return {'inflight': app.state.inflight}
 ```
+
+单进程、单事件循环下，示例的加减操作中间没有让出执行权。异常和任务取消只要能正常展开调用栈，就会经过 `finally`。若进程被强制杀死，外部采集系统可能只看到最后一次非零样本。
+
+内部观测路径应限制在管理网络内，直接按 Pod 地址采集。通过 Service 随机访问该路径可能连续命中不同副本，前一次看到 3、后一次看到 0，并不意味着原来的三个请求已经完成。
+
+多进程模式下，进程内变量无法表示整个 Pod 的活动量。即使采集请求指向固定 Pod，也可能由任意工作进程响应。可采用按进程汇总的指标方案，并检查工作进程集合是否完整。
+
+### 流式响应的结束点
+
+某些中间件只在获得响应对象之前计时。对于流式下载，响应对象可能很快创建，而后续数据仍需逐块生成。此时提前减少计数，会造成应用已经空闲的假象。
+
+等待下游 ASGI 调用返回，通常能够覆盖响应体生成以及框架在返回前等待的后台任务。若需要区分发送耗时和后台处理耗时，可包装 `send`，记录最后一个响应体消息发送完成的时间，再记录应用返回时间。
+
+最后一个响应体消息的 `more_body` 为假，只表示应用已结束常规响应体发送。代理缓冲、网络传输和客户端读取仍可能继续。完整性验证应检查预期字节数、内容摘要或业务结束标记。
+
+独立创建且未被等待的异步任务不受上述计数器保护。需要保证执行的操作，例如订单确认后的通知，可将任务记录与订单变更放入同一数据库事务，再由独立消费者读取并按业务标识去重。
+
+### 采样间隔的盲区
+
+假设每 5 秒采集一次活动量，某次请求从第 1 秒开始、第 2 秒结束。第 0 秒和第 5 秒的快照都为零。仅凭这两次快照，无法区分完全空闲与短请求持续到达两种情况。
+
+可在业务入口增加单调递增的请求开始计数器，与在途量同步采集。对于未重启且采集完整的实例，窗口内开始计数的差值表示新增调用次数；活动量反映窗口结束时还有多少调用未结束。
+
+例如窗口开始时有 4 个在途请求，期间新增 3 个，结束时仍有 2 个。按守恒关系，窗口内退出调用栈的数量为 `4 + 3 − 2 = 5`。其中可能包含取消和异常，不能直接计作成功响应。
+
+## 五、安排容器终止与进程退出预算
+
+### 终止期间的并行事件
+
+Pod 被删除时，节点上的容器终止流程和控制面更新服务端点的流程可以并行推进。不能假定节点执行 `preStop` 以前，所有网关和节点都已停止向该 Pod 转发请求。
+
+终止中的端点可能仍保留在 EndpointSlice 中。正常终止时，`terminating` 用来标识终止过程，普通流量通常依据 `ready` 条件过滤端点；支持排空的消费方还可以结合 `serving` 判断服务能力。
+
+若 Service 设置了 `publishNotReadyAddresses`，或者代理在所有本地端点都终止时采用特殊转发策略，实际选择可能不同。核对端点条件时，需要同时确认服务策略和代理实现。
+
+以下配置是 Deployment 的 `spec.template.spec` 片段。假设镜像内包含 `sh`、`touch`、`sleep` 以及支持优雅关闭超时参数的 Uvicorn，且进程直接接收容器停止信号。
+
+```yaml
+terminationGracePeriodSeconds: 60
+containers:
+  - name: orders
+    image: registry.example.com/orders:v2
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    args: ["--workers", "1", "--timeout-graceful-shutdown", "35"]
+    startupProbe:
+      httpGet: {path: /startupz, port: 8000}
+      periodSeconds: 3
+      failureThreshold: 15
+    readinessProbe:
+      httpGet: {path: /readyz, port: 8000}
+      periodSeconds: 2
+      failureThreshold: 2
+    livenessProbe:
+      httpGet: {path: /livez, port: 8000}
+      periodSeconds: 10
+      failureThreshold: 3
+    lifecycle:
+      preStop:
+        exec:
+          command: ["sh", "-ec", "touch /tmp/orders.draining && sleep 10"]
+```
+
+钩子先创建标志文件，再等待 10 秒。期间若直接访问就绪路径，应用会返回 503。终止中的 Pod 不一定继续收到周期性就绪探测，因此不能把探针再次执行当作钩子完成的前置条件。
+
+若容器使用只读根文件系统，需要为标志目录提供可写挂载并核对运行身份。若创建文件失败，示例中的等待也会跳过。验证时应检查钩子失败事件，不能把配置中的等待值视为实际经过的时间。
+
+### 优雅关闭的责任划分
+
+常规终止时，容器宽限期在执行停止钩子前就已开始计时。钩子完成后，容器运行时通常向主进程发送 SIGTERM。若入口由外层脚本启动，需要确认脚本使用 `exec` 替换进程或正确转发信号。
+
+Uvicorn 收到正常关闭信号后会停止接受新连接，通知已有连接关闭，并等待活动连接及相关任务结束。显式设置的优雅关闭超时限制等待过程，超时后服务器会尝试取消仍未完成的任务。
+
+FastAPI 的 lifespan 清理逻辑适合释放连接池等共享资源。若到清理阶段才修改就绪状态，通常已经错过了停止监听前的传播窗口。另行注册信号处理器还可能覆盖服务器原有的退出逻辑。
+
+| 时间项目 | 假设预算 | 验证方式 |
+|---|---:|---|
+| 停止钩子中的等待 | 10 秒 | 比较创建标志与钩子结束时间 |
+| 服务器等待活动任务 | 35 秒 | 核对关闭日志、任务取消及剩余调用 |
+| 应用资源清理 | 5 秒 | 分别记录连接池和客户端关闭耗时 |
+| 调度与退出余量 | 10 秒 | 对比容器结束时刻和终止截止时间 |
+
+预算合计为 60 秒。表中的清理时间是设计目标，配置并未自动为每次连接池关闭施加 5 秒限制。若关闭操作可以无限等待，仍需在对应资源管理代码中设置超时并记录失败。
+
+取消异步任务也不保证立即终止底层工作。阻塞式驱动、线程池中的同步函数或数据库服务器上的查询可能继续执行。应分别设置连接获取、语句执行和外部调用的期限，并验证取消后连接是否仍可安全复用。
+
+### 请求开始时刻的影响
+
+假设第 0 秒创建摘流标志，第 10 秒服务器收到终止信号，第 45 秒耗尽等待预算。一个在第 9 秒进入的请求若还需执行 30 秒，预计在第 39 秒结束，仍处在等待窗口内。
+
+若该请求需要 40 秒，就要到第 49 秒才能结束。虽然容器名义上有 60 秒宽限期，服务器仍可能在第 45 秒取消任务。只延长容器宽限期而保持服务器等待时间不变，不能解决这一类超时。
+
+反之，若把服务器等待时间改为 55 秒，单是钩子等待和服务器等待就需要 65 秒，已经超过容器预算。宽限期耗尽后，剩余进程可能被强制终止，清理逻辑也可能没有机会运行。
+
+## 六、核对网关路由和连接复用
+
+### 固定上游的切换方式
+
+假设 Nginx 位于集群内，两个 Service 均在 `orders` 命名空间，服务端口为 8000，集群域为 `cluster.local`。以下是 `http` 上下文中的绿池生效配置，切流前对应位置为 `orders_blue`。
 
 ```nginx
-upstream fastapi_green {
-    server 10.20.3.11:8000 max_fails=2 fail_timeout=3s;
-    server 10.20.3.12:8000 max_fails=2 fail_timeout=3s;
-    keepalive 64;
+upstream orders_blue {
+    server orders-blue.orders.svc.cluster.local:8000;
+    keepalive 32;
+}
+upstream orders_green {
+    server orders-green.orders.svc.cluster.local:8000;
+    keepalive 32;
 }
 server {
+    listen 8080;
     location /api/ {
-        proxy_pass http://fastapi_green;
+        proxy_pass http://orders_green;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header X-Trace-Id $request_id;
+        proxy_set_header X-Request-Id $request_id;
         proxy_connect_timeout 2s;
-        proxy_read_timeout 25s;
-        proxy_send_timeout 10s;
-        proxy_next_upstream error timeout http_502;
-        proxy_next_upstream_tries 2;
+        proxy_read_timeout 30s;
+        proxy_next_upstream off;
     }
 }
 ```
 
-这里有两处容易踩坑。`proxy_http_version 1.1` 与 `Connection ""` 必须配合，否则 keepalive 不生效，每次请求都新建 TCP 连接，摘流时反而更容易出现连接重置。
+示例使用固定的上游组，不依赖额外的动态权重接口。配置切换前应检查语法和服务名解析，切换后核对各网关副本加载的配置版本。单个副本加载成功并不表示全部入口同时生效。
 
-另外 `proxy_next_upstream` 只在未向客户端发送响应头时生效。FastAPI 流式响应一旦开始输出 chunk，重试就无法挽回，所以流式接口要么设短超时，要么单独建一个 upstream。
+普通 ClusterIP 服务名通常解析为虚拟地址。此时网关记录的 `$upstream_addr` 可能只有 Service 地址，无法直接识别最终 Pod。应用日志应补充实例标识、槽位和版本，再通过网关传入的请求标识关联。
 
-### 5.2 长连接与连接池排空
+若 Service 被删除后重建，虚拟地址可能变化。静态上游名称在配置加载时解析，后续地址变化未必自动生效。使用无头服务或动态解析时，需要另行检查地址刷新机制，不能沿用固定虚拟地址的假设。
 
-长连接是两个方向的：一是客户端到网关，二是网关到后端。网关到后端由 Nginx keepalive 池管理，切换后残余空闲连接不会自行断开。
+### 空闲池与平滑重载
 
-我的做法是在摘流脚本里分段关闭：先权重降 0，等 20 秒让活跃请求结束，再发 HUP 重载 Nginx 断掉旧 upstream 的所有空闲连接。这个 20 秒来自我们压测里后端最长尾耗时 18.4 秒。
+`keepalive 32` 限制每个工作进程为对应上游组缓存的空闲连接数，不限制活动连接总数。假设有 4 个工作进程，一个上游组理论上可缓存 128 条空闲连接，实际数量还取决于负载与超时。
 
-客户端到网关的连接由 TCP keepalive 兜底。Linux 的 `tcp_keepalive_time` 默认 7200 秒，对蓝绿发布毫无意义；我把网关侧调整为 60 秒探测、15 秒重试、3 次失败断开。
+蓝池和绿池使用不同的上游组。新配置选中绿池时，不会因蓝池空闲连接尚未过期就自动改走蓝池。此时若仍有蓝池请求，优先检查旧工作进程、未更新的网关副本和绕过网关的内部调用方。
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-OLD=$1   # 例如 blue
-NEW=$2   # 例如 green
-# 1. 新池预热并确认就绪
-kubectl -n orders wait --for=condition=Ready pod -l slot=$NEW --timeout=120s
-# 2. 网关先切 5% 灰度流量，观察 90 秒
-curl -fsS -X POST http://gw-admin:8080/weights \
-  -H 'Content-Type: application/json' \
-  -d "{\"$NEW\":5,\"$OLD\":95}"
-sleep 90
-# 3. 灰度无异常，全量切换
-curl -fsS -X POST http://gw-admin:8080/weights \
-  -H 'Content-Type: application/json' \
-  -d "{\"$NEW\":100,\"$OLD\":0}"
-# 4. 等待在途请求排空后优雅下线旧池
-sleep 20
-kubectl -n orders scale deploy app-$OLD --replicas=0
-```
+Nginx 平滑重载会启动使用新配置的工作进程，旧进程继续处理已有工作并逐步退出。重载返回成功不能证明所有旧请求已经结束。长时间下载和升级连接可能让两代进程共存较长时间。
 
-## 六、监控指标与自动化回滚阈值
+TCP 保活探测用于发现失联对端，不具备按业务版本迁移请求的能力。缩短探测间隔也无法替代 HTTP 空闲连接管理，更不能证明已经发送的写请求是否被后端执行。
 
-### 6.1 排空阶段核心观测指标
+### 超时和重试边界
 
-没有可观测性，蓝绿发布就只是“胆子大”。我在排空链路埋了 6 个必看指标：旧池在途请求数、readiness 置 false 到 TTL 摘除的时间差、502/504 率、上游连接错配数、排空耗时 P99、新旧版本接口耗时差。
+配置关闭了上游自动重试，便于在验证阶段观察首次尝试的真实结果。`proxy_read_timeout` 约束相邻读取操作之间的等待时间，而非整个响应的总时长。持续发送数据的流式请求可能远超 30 秒。
 
-其中“上游连接错配数”是我们自定义的指标：Nginx 侧统计请求仍指向旧 upstream 时后端返回连接关闭的次数，这个数只要大于 0，就说明平滑摘流还有缺口。
+对于查询接口，若策略允许重试，仍需限定总期限和尝试次数，并确认存在可用的替代上游。只有一个虚拟地址的上游组并不等价于配置了若干可由网关逐一选择的 Pod 地址。
 
-我用的判断标准是：切流窗口内 502 增量小于 0.05%，且排空耗时 P99 小于 15 秒，才算这次发布通过。
+对于创建订单，连接中断可能发生在事务提交之后、响应到达之前。客户端此时无法仅凭超时判断写入失败。安全重试需要稳定的业务幂等键、唯一性约束和已提交结果的查询路径。
 
-为了让指标能跨版本对比，每次发布都记录新池的版本号、变更提交和流量权重，再把这些标签打到大盘曲线上。一旦某次切换出现异常，可以立刻对齐当时的请求峰值与探针周期，避免事后猜参数。
+例如同一租户两次提交相同订单键，首次请求已写入但未送达响应，第二次请求应返回既有订单。若键相同而金额不同，则应报告参数冲突，不能静默复用不匹配的历史结果。
 
-### 6.2 自动回滚阈值与熔断
+## 七、设计可重复的切流验证实验
 
-自动化回滚的关键是阈值要测出来，而不是拍出来。根据压测基线，新池 5 分钟内的 5xx 率超过 0.3%，或 P99 从 210ms 恶化到 420ms，或 healthcheck 失败节点数超过 2 个，满足任意一条即触发回切。
+### 建立固定到达率基线
 
-回切本身也走同一套流程，只不过方向相反。回切时把新池权重降到 0，把旧池权重恢复到 100，旧池若已缩容为 0 则先恢复副本并等待就绪。
+验证可以拆为三组：只运行基线流量、切换路由但保留蓝池、切流后再触发旧实例终止。各组保持接口、到达率和连接复用策略一致，便于区分配置重载与容器退出分别造成的影响。
 
-```yaml
-apiVersion: monitoring.coreos.com/v1
-kind: PrometheusRule
-metadata:
-  name: bluegreen-drain-alerts
-spec:
-  groups:
-    - name: fastapi-drain
-      rules:
-        - alert: HighDrainLatency
-          expr: histogram_quantile(0.99,
-            sum(rate(http_drain_seconds_bucket[5m])) by (le)) > 15
-          for: 2m
-          labels: { severity: warning }
-        - alert: CutoverServerErrors
-          expr: sum(rate(http_requests_total{status=~"5..",slot="green"}[2m]))
-            / sum(rate(http_requests_total{slot="green"}[2m])) > 0.003
-          for: 1m
-          labels: { severity: critical }
-```
-
-回滚按钮不能只放在流水线里，还要有值班侧的一键回切入口。我们把回切封装成一个需要审批的脚本，执行前自动抓取当前新旧池流量、错误率、在途连接快照写入审计日志。
-
-## 七、压测演练数据与参数调优结论
-
-### 7.1 压测环境与流量模型
-
-为了验证这套排空链路，我们在预发环境用 k6 打了 3 轮压测，持续 20 分钟，峰值 2,400 QPS，请求构成是 70% 查询（平均 35ms）、20% 写入（平均 85ms）、10% 大分页导出（平均 1.6s，P99 到 7s）。
-
-每次压测期间执行 4 次蓝绿切换，分别在低峰、常态、峰值的 1.2 倍和 1.5 倍时触发，重点观察错误率和 P99 抖动。
-
-压测脚本不只发请求，还会在切流时刻记录当前在途请求数，并在探针周期与 preStop 窗口内持续采集错误明细。下面这段 k6 脚本负责在压测过程中触发一次切换并标注阶段，方便把请求错误和发布动作在时间轴上对齐。
+下面的 k6 示例要求通过环境变量 `BASE_URL` 指定隔离环境网关地址，不带末尾斜杠。每次迭代发起一个查询，不跟随重定向。脚本只生成流量，不修改路由，也不执行任何缩容动作。
 
 ```javascript
-import http from "k6/http";
-import { sleep } from "k6";
+import http from 'k6/http';
+import { check } from 'k6';
 
 export const options = {
-  stages: [
-    { duration: "2m", target: 800 },
-    { duration: "10m", target: 2400 },
-    { duration: "3m", target: 0 },
-  ],
+  scenarios: {
+    queries: {
+      executor: 'constant-arrival-rate',
+      rate: 100, timeUnit: '1s', duration: '3m',
+      preAllocatedVUs: 40, maxVUs: 120,
+    },
+  },
 };
 
 export default function () {
-  const res = http.get("http://api.intra.local/api/orders?page=1");
-  if (res.status >= 500) {
-    console.warn(`cutover 5xx: ${res.status}`);
-  }
-  sleep(0.2);
+  const r = http.get(`${__ENV.BASE_URL}/api/orders`, {
+    redirects: 0, timeout: '12s',
+  });
+  check(r, {
+    'valid response': x => x.status === 200 && x.body === '{"items":[]}',
+  });
 }
 ```
 
-第一轮我们用的是最初的配置，切流期间错误率 1.6%，P99 拉高到 2.8 秒；第三轮在全部改造完成后，错误率降到 0.02% 以下，P99 峰值 312ms。
+该检查针对示例应用的紧凑 JSON 输出，连空白变化也会判为失败。若接口允许不同序列化格式，可解析响应后检查字段类型和数组长度，另行统计解析错误以及状态码异常。
 
-### 7.2 参数对比与调优结论
+按每秒 100 次、持续 180 秒计算，计划启动 18,000 次迭代。实际结果应核对已启动和已完成迭代、HTTP 请求数及 `dropped_iterations`。发压端未能启动的迭代不能记成后端返回的错误。
 
-调优前后最大变化来自三组参数：探针周期、preStop 时长与 Nginx keepalive 池关闭时机。下面这张表是我们线上和预发合并后的实测口径。
+假设平均每次迭代耗时 200 毫秒，在稳定条件下平均并发需求约为 `100 × 0.2 = 20`。若平均耗时升至 1.5 秒，维持同一到达率约需 150 个并发执行单元，已经超过示例上限 120。
 
-| 调优项 | 改造前 | 改造后 | 压测错误率 | 排空 P99 | 说明 |
-|---|---|---|---|---|---|
-| readiness 探测 | 10s×3 次 | 2s×2 次 | 1.6% → 0.02% | — | 摘流窗口缩短 22 秒 |
-| preStop 时长 | 0s | 12s | — | — | 覆盖 iptables 传播 P99 |
-| 进程排空超时 | 0s | 45s | 0.02% → 0.01% | 14.8s | 仅长尾导出受保护 |
-| Nginx keepalive 关闭 | 不关闭 | 摘流后 20s 重载 | 0.01% → 0.00% | — | 清空残余空闲连接 |
-| terminationGrace | 30s | 60s | — | — | 大于 preStop 加排空上限 |
+这时即使服务端错误率没有增加，也不能判定目标负载下表现正常。实际发送量可能已经下降。需要结合发压端资源占用、丢弃迭代数和后端请求到达量解释延迟分布。
 
-调优后有一个反直觉的结论：单靠把 `terminationGracePeriodSeconds` 调大并不能减少错误，因为如果进程没有主动排空逻辑，SIGTERM 到达的那一刻该断的请求还是会断。
+### 分离路由与终止实验
 
-真正起作用的顺序是“探针摘就绪、网关摘流、进程 graceful shutdown、连接池清理”这四步，任何一步缺失都会在监控上留下痕迹。
+路由实验可在第 60 秒安排切换，并在第 58 秒单独向蓝池发起一次慢查询。前置条件是确认查询已进入目标实例。若等待时间恰为 8 秒且忽略传输开销，响应应在第 66 秒附近完成。
 
-压测还暴露了一个容易被忽略的细节：单次排空本身很快，但只要请求链路里串联了慢 SQL，单个长尾请求就会把整个 Pod 的退场时间拖到十几秒。因此我们在发布前会先检查慢查询与导出任务队列，并把大分页接口单独限流，避免蓝绿切换恰好撞上长任务高峰。
+该实验检验的是旧响应能否跨越路由变化，并未验证 SIGTERM。由于慢查询会在 10 秒停止钩子结束前完成，即使同时触发删除，也可能完全没有覆盖服务器等待活动请求的代码路径。
 
-## 八、高频坑与上线检查清单
+终止实验可使用独立的单副本测试池，通过隔离网络直接指向目标 Pod。以标志文件创建为第 0 秒，在第 6 秒发起慢查询。若第 10 秒停止监听，预计仍有约 4 秒工作需要服务器等待。
 
-### 8.1 六个高频踩坑清单
+直接请求绕过了正常服务发现，目的在于构造一个确定的在途任务。它应单独标记并从路由残留统计中剔除。若请求未在停止监听前进入应用，则本轮不满足实验前提，不能计为排空成功。
 
-| 编号 | 坑描述 | 典型表现 | 正确做法 |
-|---|---|---|---|
-| 1 | 用 liveness 兼做 readiness | 新 Pod 预热期反复重启 | 三探针分离，启动期用 startupProbe |
-| 2 | preStop 超过 gracePeriod | 进程收不到 SIGTERM | preStop 加排空上限小于 gracePeriod |
-| 3 | 只改 K8s Service 不摘网关 | 切流时仍命中旧 Pod | 先网关权重归零再删端点 |
-| 4 | 忽略 Nginx keepalive 残余连接 | 切流后间歇连接重置 | 摘流后延迟重载清空连接池 |
-| 5 | 进程内无在途计数 | SIGTERM 直接中断异步任务 | ASGI 中间件计数加超时兜底 |
-| 6 | 无基线就设回滚阈值 | 误回滚或回滚太慢 | 压测先测出 P99 与 5xx 基线 |
+| 验证项目 | 控制变量 | 预期证据 |
+|---|---|---|
+| 保留蓝池切流 | 只改入口路由 | 蓝池旧请求完成，新增请求转入绿池 |
+| 终止时存在慢请求 | 等待上限为 35 秒 | 收到关闭信号后仍返回完整响应 |
+| 缩短等待上限 | 测试副本改为 1 秒 | 剩余约 4 秒的任务可能被取消 |
+| 关闭连接复用 | 仅改变一段链路的复用策略 | 比较该段建连量与残留请求数 |
+| 恢复蓝池路由 | 保持蓝池容量与数据兼容 | 蓝池能读取绿池写入的数据 |
 
-### 8.2 上线前检查清单
+负向对照需要同时记录服务器取消日志和客户端结果。响应头尚未发送时，异常可能表现为服务端错误；若已经发送部分响应，客户端可能看到成功状态码却读取失败。不能要求所有中断都呈现为同一个网关状态码。
 
-- [ ] `/readyz` 在 draining 时返回 503，且探针 period ≤ 3s、failureThreshold ≤ 2。
-- [ ] `preStop sleep` 覆盖本集群 iptables 或 ipvs 规则同步 P99。
-- [ ] `terminationGracePeriodSeconds` 大于 preStop 加进程最大排空耗时。
-- [ ] Nginx 侧配置 `proxy_http_version 1.1`、`Connection ""` 与 `proxy_next_upstream`。
-- [ ] 排空脚本按“灰度 5% → 观察 90s → 全量 → 排空旧池”执行，任一步失败可回退。
-- [ ] 监控面板包含在途请求数、排空耗时 P99、5xx 增量、连接错配数四项。
-- [ ] 压测至少覆盖 1.2 倍峰值期间做蓝绿切换，并记录错误率与 P99 基线。
+## 八、依据观测结果决定缩容或回退
 
-这套链路跑通以后，同样的蓝绿切换从原来每次提心吊胆，变成了流水线里的一次常规动作。真正让人安心的不是“切换快”，而是每一个时间窗口都有明确的上限和观测手段。
+### 统一错误率的统计口径
 
-复盘这套方案时，我最想提醒团队的一点是：蓝绿发布不是改一次 Service 选择器就结束，它同时涉及容器生命周期、探针周期、网关连接池和客户端重试策略。只有把这些环节的默认值逐个对齐到同一张时间表上，零停机才不会停留在演示环境里。
+以网关最终响应为分母，可以衡量调用方看到的 HTTP 错误；以上游尝试次数为分母，可以衡量代理到后端的失败。若启用了重试，同一个外部请求可对应多次尝试，两个比例不能直接相加。
+
+假设网关导出 `gateway_requests_total`，该计数器在请求结束时递增一次，`slot` 表示目标池，`status` 表示最终状态。以下查询计算最近 5 分钟绿池的 5xx 比例，要求分母大于零。
+
+```promql
+(
+  (
+    sum(increase(gateway_requests_total{slot="green",status=~"5.."}[5m]))
+    or vector(0)
+  )
+  / sum(increase(gateway_requests_total{slot="green"}[5m]))
+)
+and (sum(increase(gateway_requests_total{slot="green"}[5m])) > 0)
+```
+
+分子在没有错误序列时补零，前提是采集正常且标签定义无误。分母无流量时查询不返回有效比例。若部分网关失联，剩余实例仍可能给出看似正常的数值，因此要独立检查采集覆盖率。
+
+例如基线窗口内有 10,000 次响应和 5 次错误，切流窗口内有 2,000 次响应和 4 次错误。错误率分别为 0.05% 和 0.20%，相差 0.15 个百分点，后者是前者的 4 倍。只比较错误条数会得出相反判断。
+
+还应单列连接失败、请求超时和响应体校验失败。部分故障发生在网关生成最终状态之前，另一些发生在成功响应头之后。若同一请求同时触发多种异常，汇总受影响请求数时需要按请求标识去重。
+
+### 排空耗时的计算方法
+
+正常切流可把所有入口确认新路由的时刻记为起点，把最后一个旧池业务调用结束且此后没有新增调用的时刻记为终点。若起点时已经空闲且后续没有新增，则等待时间记为零。
+
+判断后续没有新增需要有限的观察窗口。假设观察期为 30 秒，第 12 秒出现一条新的蓝池请求，则应记录为迟到请求，重新检查来源，并从该次活动结束后重新计算连续空闲时间。
+
+若统计的是容器退出耗时，起点应改为终止流程开始，终点为容器结束。该值包含钩子等待和资源清理，不能与业务活动归零时间混用。被强制终止的样本应单独标记，避免只统计正常退出的实例。
+
+当发布次数很少时，直接列出每个实例的时间线、最大等待值和取消数量，比单独报告高分位数更有解释力。跨实例计算请求延迟分位数时，应合并相同边界的直方图桶，而非求各实例分位数的平均值。
+
+### 缩容前的决策条件
+
+**继续保留蓝池**：任一网关尚未确认配置、应用指标缺失、旧池仍有新增请求，或绿池尚未获得足够样本。此时应先区分路由未收敛、旁路调用和采集缺口，不能把缺失的活动量当作零。
+
+**恢复蓝池路由**：绿池出现可重复的业务校验失败，或错误和延迟超过预先定义的服务目标。恢复前检查蓝池的就绪容量与数据兼容性；若新格式已无法被旧版本读取，应先处理兼容问题。
+
+**允许蓝池缩容**：全部入口已确认新路由，观察窗口内蓝池无新增业务，所有目标实例在途量归零，绿池满足容量和正确性要求，且保留旧版本的观察期已经结束。缩容后仍需核对退出原因和客户端完整性检查。
+
+对于 WebSocket、长轮询和持续推送，普通 HTTP 计数不能覆盖所有会话。此类服务还需记录活跃会话、最后确认的消息位置及重连结果。只有客户端能在新池恢复会话，关闭旧连接才不会造成业务数据缺口。

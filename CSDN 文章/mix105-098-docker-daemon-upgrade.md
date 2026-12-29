@@ -1,409 +1,368 @@
 # Docker Engine 平滑升级实战：live-restore 零中断与回退方案
 
-> 凌晨一点给计费集群做了一次常规 Docker 升级，daemon 重启后 42 个容器瞬间退出，核心链路断了 11 分钟。
-> 复盘时我们发现，问题不在缺少升级脚本，而是把 live-restore 当成了万能开关，还在升级包里意外重启了 containerd。
-> 下面按我重构 36 节点生产集群后的实战经验，拆解零中断热升级链路、参数取舍与 30 秒离线回退预案。
+Docker Engine 升级期间，`docker ps` 可能暂时无法连接，而已经建立的 HTTP 连接仍能传输数据。前者依赖守护进程提供的管理接口，后者主要依赖应用进程和内核维护的网络状态。
 
----
+`live-restore` 允许独立容器在 Docker 守护进程不可用时继续运行。判断升级是否达到零中断目标，还需要分别检查容器有没有重启、请求有没有失败，以及新版守护进程能否重新管理原有容器。
 
-## 一、故障复盘与升级边界评估
+以下示例限定在使用 systemd 的 Linux 主机，Docker Engine 以系统服务运行，软件包来自 Docker 的 Debian 系仓库。命令假设具备相应管理权限，客户端连接本机，演练节点不承载生产写入。
 
-### 1.1 一次午夜升级事故复盘
+## 一、根据版本与负载选择升级路径
 
-那是去年双十一前的一次安全补丁窗口，集群主力版本是 Docker 24.0.7，需要升到 26.1.4。团队写了两页操作手册，却漏了最关键的两行检查：没有启用 `live-restore`，也没有确认包管理器是否会顺带重启 `containerd`。
+### 补丁版本的适用范围
 
-我在 `billing-07` 执行升级包安装时，`docker.service` 重启未启用热恢复，42 个容器全部收到 SIGTERM 退出。3 个对账 Worker 触发分布式锁等待，恢复耗时 11 分钟，吞吐从 12 万跌到 3.2 万。
+Docker 将升级期间的热恢复支持范围限定在补丁版本更新。以历史版本号说明，`26.1.3 → 26.1.4` 属于同一补丁系列，`26.0.x → 26.1.x` 已改变次版本，`24.0.7 → 26.1.4` 还跨越了主版本。
 
-这次事故让我定下一条铁律：任何生产节点的 Docker 升级，都必须先证明「容器进程 PID 全程不变」，再谈发版速度。仅仅看页面绿灯或者滚动日志恢复，永远无法判断业务是否在底层断链。
+版本号只能筛选候选路径。即使目标仅高一个补丁版本，仓库依赖也可能要求更换运行时软件包。相反，安装计划没有更换运行时，也不能据此推断跨版本接管受支持。
 
-### 1.2 哪些场景无法零中断
+跳过中间版本还可能造成新守护进程无法恢复与存量任务的连接。此时应用可能继续监听端口，但管理接口无法可靠地停止、更新或检查这些任务。重新部署前需要查清旧实例是否仍在工作。
 
-`live-restore` 不是魔法，它只保活「既有容器进程」，并不覆盖所有集群形态。如果集群跑在 Kubernetes 上，dockershim 早已移除，升级节点必须通过 cordon 和 drain 排水；如果是 Swarm 模式，启用了 `live-restore` 本身就会与 daemon 校验冲突。
+| 变更内容 | 可选路径 | 验收依据 |
+| --- | --- | --- |
+| 同系列补丁，运行时与关键配置不变 | 单节点热恢复演练 | 原实例身份、管理能力和请求结果 |
+| 跨次版本或主版本 | 新节点部署后切换流量 | 新实例功能、容量和旧连接排空情况 |
+| 更换存储驱动或数据目录 | 独立迁移数据并重建验证环境 | 镜像可用性、卷挂载和数据一致性 |
+| 重启宿主机或更换内核 | 迁移负载或安排停机 | 副本可用性和重启后的服务状态 |
 
-除此之外，还有几类容器场景不能依赖它：正在执行长事务或数据导入的 `docker exec` 会话会在 daemon 重启瞬间断连；开启宿主机 `userns-remap` 或切换存储驱动时必须全量重建容器；需要同步更新内核防火墙链的旧容器，也不会自动继承重启后的新 NAT 规则。
+### 不同负载的连续性
 
-因此做方案设计前，必须先给节点打标签：纯无状态 API 容器、可迁移批处理任务、强状态单机容器，各自对应不同的升级路径。
+独立容器可以由 Compose 创建。是否适合热恢复取决于运行方式，而非创建命令。升级期间执行 `docker compose up` 可能触发容器重建，导致原实例与新实例无法按同一标识比较。
 
-### 1.3 版本跨度与兼容红线
+Swarm 服务的任务由编排器维护，不属于独立容器热恢复的适用对象。对于 Kubernetes 节点，先确认实际使用的容器运行时接口。直接连接 containerd 的节点不会因启用 Docker 热恢复而获得额外保护。
 
-跨大版本升级最容易踩中三类变更：Docker 25 移除 Compose v1 与部分废弃 API 参数；Docker 26 默认强化 containerd 镜像存储与 iptables 后端演进，并保留大量旧插件兼容提醒；跨多个次版本时，`containerd.io` 往往同步跨越 1.6 到 1.7。
+对无状态接口，关键指标是请求能否在规定时间内得到正确响应。对消息消费者，还要检查分区归属、已提交偏移量和重复处理记录。进程未退出并不排除心跳超时引起的重新分配。
 
-如果只是同一主版本内的小版本补丁，例如 26.1.0 到 26.1.4，`containerd` 二进制无需变动，`live-restore` 可以真正做到容器零退出。若要跨大版本，就必须提前拆分 containerd 升级窗口，或改用蓝绿节点替换。
-
-| 升级方案 | 业务中断 | 回滚耗时 | 适用节点 | 核心风险 |
-| --- | --- | --- | --- | --- |
-| 停服直接重启 | 5～15 分钟 | 30 秒 | 测试机、批处理 | 容器全退，状态恢复失败 |
-| live-restore 热升 | 0 秒 | 25 秒 | 同 containerd 版本 | 新容器有 10 秒黑洞 |
-| 蓝绿节点替换 | 0 秒 | 0 秒 | 含状态、跨大版本 | 需双机与数据同步 |
-| 离线包回退 | 0 秒 | 20～40 秒 | 灰度与紧急止血 | 旧版 daemon 接管状态 |
-
----
-
-## 二、热恢复机制与内核限制
-
-### 2.1 进程托管链路拆解
-
-要理解 `live-restore` 为什么能保住容器，必须看清 Docker 的进程树。`dockerd` 只是控制面 API 入口，真正托管容器的是 `containerd`，而实际持有容器进程生命周期的，是每个容器独立的 `containerd-shim-runc-v2` 进程。
-
-当只重启 `docker.service` 时，`containerd` 和所有 `shim` 进程保持在线，容器主进程继续运行，只是控制面 API 短暂不可用。等新版本 `dockerd` 启动后，它会通过 `/run/containerd/containerd.sock` 重新接管这些正在运行的容器。
-
-这也是热升级的唯一前提：控制面可以换，但 `containerd` 与 `shim` 的父子链不能断。
+单写数据库的限制更严格。失去管理连接不能视为旧主库已经停止写入。切换前必须通过数据库自身的选主与隔离机制确认写权限归属，否则两个进程可能同时接受相互冲突的更新。
 
 ```mermaid
 flowchart TD
-    A["1. 升级前体检与离线包缓存"] --> B{"daemon.json 预检通过"}
-    B -- 否 --> R1["中止升级并修复配置"]
-    B -- 是 --> C{"containerd 包版本变化"}
-    C -- 否 --> D["停止 docker.socket 与 docker.service"]
-    C -- 是 --> E["业务摘流或蓝绿迁移节点"]
-    D --> F["仅升级 docker-ce 并校验配置"]
-    E --> G["停服升级 containerd 与 docker-ce"]
-    F --> H["启动 docker.service 并比对 PID"]
-    G --> H
-    H --> I{"全部容器 PID 未变且健康"}
-    I -- 是 --> J["灰度观察 30 分钟并逐批放量"]
-    I -- 否 --> K["30 秒内切离线包回退"]
+    A["确认负载类型和目标版本"] --> B{"独立容器且仅升级补丁？"}
+    B -->|否| C["迁移负载或安排停机"]
+    B -->|是| D{"运行时与关键配置保持不变？"}
+    D -->|否| C
+    D -->|是| E["确认热恢复生效并采集基线"]
+    E --> F["在隔离节点执行升级"]
+    F --> G{"原实例、管理接口和业务探测均通过？"}
+    G -->|是| H["按剩余容量确定下一批规模"]
+    G -->|否| I["暂停扩批并隔离异常节点"]
+    I --> J["区分配置修复、版本回退与实例重建"]
 ```
 
-### 2.2 热恢复核心参数取舍
+## 二、守护进程离线时的容器行为
 
-启用热恢复的核心开关只有 `daemon.json` 里的 `"live-restore": true`。但在生产环境里，我还会同时调整 `shutdown-timeout` 为 `30` 秒，给高负载节点上的日志刷盘与连接断开留足缓冲。
+### 进程与管理连接
 
-systemd 侧的 `TimeoutStopSec` 默认是 90 秒，看起来已经够用，但如果你的节点挂了大量容器并开启了日志落盘，建议仍显式通过 drop-in 设为 120 秒，避免 systemd 强杀 daemon 时留下脏锁文件。
+在常见的 Linux 运行时组合中，`dockerd` 接收 Docker API 请求，并借助 `containerd` 管理容器任务。运行时垫片进程 `containerd-shim` 负责与任务交互、收集退出状态等工作。
 
-要特别记住一个取舍：热恢复期间 daemon 不再接管容器标准输出，原来从 `docker logs` / journald daemon 日志看到的实时输出会短暂缺失；另外，`live-restore` 与 Swarm 互斥，二者不能在同节点同时开启。
+容器进程启动后，内核负责调度线程、维护文件描述符和网络命名空间。一次普通的应用读写不需要先向 Docker API 申请许可，因此管理连接断开与应用进程退出是两类不同事件。
 
-### 2.3 守护进程隔离原则
+默认情况下，守护进程正常关闭时会停止运行中的容器。已启用热恢复时，守护进程可以在不主动停止这些独立容器的情况下退出。新进程启动后仍需找到原有状态，并与运行时重新建立管理连接。
 
-真正的致命风险来自 `containerd.service`。很多运维以为升级 Docker 只重启 docker 服务，实际 Debian 的 `containerd.io` 维护脚本会自动重启它，RHEL 的 `needrestart` 也会触发同样动作，直接打断热恢复。
+`containerd` 重启不一定导致全部容器退出。实际结果取决于垫片进程是否保留、服务停止时的信号范围以及新运行时能否重新连接。仅依据父子进程关系无法确定这些条件。
 
-一旦 `containerd` 重启，所有 shim 进程会与它断链，热恢复随即失效。我在预发复现过一次：42 个容器里 18 个直接退出，另外 24 个虽仍存活，但 `docker ps` 全部丢失。
+因此，单独验证 Engine 补丁时应保持运行时不变。如果安装过程实际重启了运行时，即使请求全部成功，也需要记录这一差异，不能把结果直接归因于 Docker 热恢复开关。
 
-落地原则只有一句：热升级阶段只允许动 `docker-ce` 相关包；若必须升级 `containerd.io`，先切大版本隔离窗口或做节点迁移。
+### 标准输出的反压
 
----
+守护进程离线后，容器仍可能向标准输出和标准错误写入日志。如果负责读取输出的进程暂停消费，管道中的未读数据会增长。缓冲区填满后，阻塞式写入可能等待可用空间。
 
-## 三、升级前基线采集与快照
+假设管道还可写入 48 KiB，应用稳定输出 12 KiB/s，读取端完全停止，则剩余空间约在 `48 ÷ 12 = 4` 秒后耗尽。若读取端仍以 8 KiB/s 消费，净增长为 4 KiB/s，估算时间变为 12 秒。
 
-### 3.1 节点体检与拓扑快照
+这个模型只描述持续写入且缓冲容量固定的情况。突发大日志、写入粒度和应用内部队列都会影响阻塞时刻。实际管道容量与内核设置有关，不能将示例数值视为默认容量或安全停机时限。
 
-每次升级前，我会先跑一遍节点体检并留档。内核建议至少 5.4 以上，如果宿主机已经启用 cgroup v2，要检查 `/sys/fs/cgroup/cgroup.controllers` 是否可读；Docker 26 对 cgroup v2 支持最好，v1 环境需额外核对低内存节点表现。
+如果请求线程在返回响应前同步写日志，阻塞会直接抬高延迟。异步日志队列可能延后该现象，也可能在队列满时丢弃记录。演练应同时观察请求耗时、队列深度和日志序号是否连续。
 
-接着检查 `/var/lib/docker` 所在分区余量，经验阈值是不低于总容量 25% 或绝对剩余 30GB 以上。跨大版本首次启动时，overlay2 可能需要扫描元数据或迁移镜像层索引，空间不足会直接导致 daemon 卡死或崩溃。
+日志文件轮转限制的是落盘文件占用，不能增大管道容量。修改守护进程的默认日志驱动或轮转参数通常只影响后续创建的容器，已有容器仍需按其创建时的日志配置分析。
 
-最后保存当前运行容器的完整基线，包括容器 ID、主机 PID、健康状态、重启次数、端口映射与网络连接，方便升级后做逐项差分。
+### 管理操作的失效方式
+
+管理接口离线时，拉取镜像、创建容器和启动新的 `docker exec` 会话都可能失败。已有交互会话断开只说明传输通道失效，不能据此确定容器内的命令是否已经提交了事务。
+
+例如，导入任务已向数据库提交批次，但客户端在收到确认前失去连接。直接重发该批次可能重复写入。可使用唯一批次号查询导入记录，只有明确未提交时才重新执行写入。
+
+容器重启策略也不能替代热恢复。重启策略针对进程退出后的启动行为，热恢复针对守护进程离线期间的存量进程。若应用在窗口内自行退出，不能假设此时一定有守护进程立即调度重启。
+
+## 三、核对服务配置与安装事务
+
+### 确认实际管理对象
+
+同一终端可能通过不同上下文管理多台主机。若包管理命令操作本机，而 Docker 客户端连接远端，采集到的容器基线将与升级对象无关。核对端点时还要检查环境变量及命令行覆盖项。
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-OUT="/opt/docker-upgrade/$(date +%Y%m%d%H%M)"
-mkdir -p "$OUT"
-
-uname -r > "$OUT/kernel.txt"
-df -h /var/lib/docker > "$OUT/disk.txt"
-cp /etc/docker/daemon.json "$OUT/daemon.json.bak"
-iptables-save > "$OUT/iptables.bak" 2>/dev/null || nft list ruleset > "$OUT/nft.bak"
-(dpkg -l 'docker*' 'containerd*' 2>/dev/null || rpm -qa 'docker*' 'containerd*') > "$OUT/pkgs.txt"
-docker info -f '{{json .}}' > "$OUT/info.json"
-docker ps -q | xargs -r docker inspect > "$OUT/containers_before.json"
-echo "[OK] baseline saved to $OUT"
+docker context show
+docker context inspect --format '{{json .Endpoints.docker}}'
+printf 'HOST=%s CONTEXT=%s\n' "${DOCKER_HOST-}" "${DOCKER_CONTEXT-}"
+docker info --format 'host={{.Name}} root={{.DockerRootDir}} driver={{.Driver}}'
+docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'
+systemctl cat docker.service docker.socket
+systemctl show docker.service containerd.service \
+  -p Id -p ExecStart -p KillMode -p TimeoutStopUSec -p CanReload -p InvocationID
 ```
 
-### 3.2 配置与离线包缓存
+`systemctl cat` 展示单元文件和覆盖片段，`systemctl show` 展示服务管理器当前加载的属性。两者不一致时，应先区分磁盘文件是否刚更新、运行中的进程是否仍使用旧参数。
 
-光备份还远远不够，回退方案能否在 30 秒内完成，取决于本地有没有旧版本安装包。我要求所有节点提前把目标版本和当前版本的 `.deb` 或 `.rpm` 全部下载到 `/opt/docker-pkg-cache/`，同时记录 SHA256，彻底摆脱回滚时依赖弱网或外网镜像源的风险。
+`InvocationID` 可用于区分同一服务的不同运行周期。以独立 systemd 单元启动的 containerd 为例，升级前后运行周期标识发生变化，说明该服务重新启动过，即使软件包版本完全相同。
 
-与此同时，我们必须显式检查 `/etc/docker/daemon.json` 和 `/etc/systemd/system/docker.service.d/` 下的所有 drop-in 配置。很多历史遗留参数，比如老旧的 `graph` 字段或已移除的 `registry-mirrors` 变体，会在新版本启动时被严苛校验直接拒绝。
+`TimeoutStopSec` 约束服务管理器等待停止的时间，`shutdown-timeout` 属于 Docker 守护进程的关闭参数。延长任意一项都不会启用热恢复，也不能保证应用请求在等待期间持续成功。
 
-把版本、包路径、containerd 兼容标记和校验和统一下沉到升级清单里，任何步骤都可审计、可复现。
+### 合并并加载热恢复配置
 
-```yaml
-job: docker-engine-upgrade-prod
-target_version: "26.1.4-1"
-rollback_version: "24.0.7-1"
-containerd_version_current: "1.6.28-1"
-containerd_version_target: "1.7.18-1"
-containerd_requires_restart: true
-rollback_dir: "/opt/docker-pkg-cache/"
-config_backup: "/etc/docker/daemon.json"
-live_restore_required: true
-max_allowed_pid_change: 0
-waves:
-  - name: "canary"
-    nodes: ["billing-07"]
-    observe_minutes: 30
-  - name: "wave-1"
-    nodes: ["billing-01", "billing-02", "billing-03"]
-    observe_minutes: 60
-```
-
-### 3.3 业务冻结与静默窗口
-
-在真正执行 `systemctl stop docker` 之前，我会通知发布平台进入 10 分钟冻结窗口，暂停 CI 流水线在目标节点上执行 `docker run`、`docker build` 以及自动扩缩容动作。
-
-同时排查是否存在运维人员挂在容器里的长连接，例如 `docker exec -it ... psql` 或在容器里执行数据导出。因为 `dockerd` 一停，这些会话会立即断开，若强行重启容易引发业务状态不一致。
-
-| 基线检查项 | 采集指标 | 放行阈值 | 不通过处置 |
-| --- | --- | --- | --- |
-| 容器盘点 | `docker ps` + inspect | 全量写入快照 | 中止重抓 |
-| 存储余量 | 镜像分区可用空间 | ≥25% 且 ≥30GB | 清理或扩盘 |
-| 离线回滚包 | 旧版包与校验和 | 可离线安装 | 补全缓存 |
-| 配置合法性 | `dockerd --validate` | 返回 0 无警告 | 删废弃字段 |
-| 跨版本差异 | containerd 版本 | 与当前一致 | 改走摘流 |
-
----
-
-## 四、daemon 配置与流量漂移
-
-### 4.1 热恢复配置要点
-
-确定走热升级路径后，第一步不是急着装包，而是先把 `live-restore` 写入配置并验证。很多节点原本只有日志轮转和默认网段配置，我建议只在必要时追加增量字段，避免一次性把所有公共配置都照抄过来，减少老版本环境差异。
-
-下面是一份面向生产的高频 `daemon.json` 模板，兼顾热恢复、日志限额与关闭超时。如果节点原来就配置了 `registry-mirrors` 或 `data-root`，合并时务必保留原路径。
+系统级 Docker 在 Linux 上通常读取 `/etc/docker/daemon.json`。如果启动参数指定了其他配置路径，校验与加载必须指向实际文件。下例是空配置环境中的最小完整对象。
 
 ```json
 {
-  "live-restore": true,
-  "shutdown-timeout": 30,
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "50m",
-    "max-file": "3",
-    "compress": "true"
-  },
-  "default-ulimits": {
-    "nofile": {
-      "Name": "nofile",
-      "Hard": 65536,
-      "Soft": 65536
-    }
-  }
+  "live-restore": true
 }
 ```
 
-### 4.2 配置预检与无损启动
+已有配置只需在原对象中合并该字段。保留原来的数据目录、桥接地址、存储驱动和运行时端点。相同选项若同时出现在启动参数和配置文件中，即使取值一致，也可能导致启动失败。
 
-配置改完不能直接重启，必须先调用二进制自带的校验入口：`dockerd --validate --config-file=/etc/docker/daemon.json`。注意要用「即将安装的新版本二进制」来跑校验，而不是旧版本，否则新版本移除的字段在旧版校验里根本看不出来。
-
-我曾经遇到过一个经典故障：升级后新 `dockerd` 因 `daemon.json` 里残留的废弃字段直接退出。好在当时 `live-restore` 让 42 个容器全部保持运行，我们立刻回滚 `daemon.json` 并重启新 daemon，仅损失 12 秒控制面时间。
-
-更稳妥的做法是在准备阶段先解压新包到临时目录，用 `/tmp/dockerd-new --validate` 预跑一遍，把所有配置语法风险提前归零。
-
-### 4.3 网络与端口规则过渡
-
-热恢复运行期间，老容器保留着升级前生成的 iptables 或 nftables NAT 规则，新启动的容器则由新版 daemon 生成新规则。如果从 Docker 24 跨到 26 且宿主机混用 legacy 与 nft 后端，可能导致宿主端口映射出现短暂双栈错位。
-
-因此，升级窗口内禁止顺手修改 `--iptables`、`--ip-forward` 或 `--bridge` 等网络启动参数；如果确实需要切换防火墙后端，必须把容器全量重建列为独立变更，不能夹带在热升级里完成。
-
-同时记得在 `DOCKER-USER` 链里确认自定义策略在新旧版本启动后依旧存在，避免业务白名单在重建链时被清空。
-
-| 参数名 | 升级前 | 升级后建议 | 热恢复是否立即生效 |
-| --- | --- | --- | --- |
-| live-restore | false | true | 下次启动生效 |
-| shutdown-timeout | 15 | 30 | 重启时生效 |
-| iptables 后端 | legacy | 保持不变 | 仅新容器生效 |
-| log-opts | 未配置 | 50m 轮转 3 份 | 仅新容器继承 |
-| data-root | 默认路径 | 保持不变 | 禁止热切换 |
-
----
-
-## 五、灰度节点零中断升级流程
-
-### 5.1 双阶段包差异判定
-
-在点击升级前，我坚持先做一次模拟干跑：Debian 系执行 `apt-get -s install docker-ce=...`，RHEL 系执行 `dnf upgrade --assumeno docker-ce`。重点看输出里有没有 `containerd.io` 的版本变化，以及是否会顺带重启或冲突。
-
-如果输出显示仅升级 `docker-ce` 与 `docker-ce-cli`，而 `containerd.io` 版本不动，就可以走纯热升级流程；如果 `containerd.io` 必须一起升级，就说明这次本质上是两个守护进程的大版本切换。
-
-此时只有两个安全选择：要么把节点从负载均衡摘掉或完成容器蓝绿迁移后再升；要么接受一次计划内的容器重启窗口，绝不能在线上假装热恢复去赌 shim 不断链。
-
-### 5.2 热升级标准操作步
-
-确认走纯热升级路线后，我会用固定脚本顺序执行，避免人工敲错命令。关键动作有三步：先确认容器数量与预期一致，再同时关闭 `docker.socket` 和 `docker.service`，最后只安装目标包并校验启动。
-
-为什么一定要关 `docker.socket`？因为只要 socket 仍处于激活状态，一旦安装脚本或自动化探针调用 `docker` 命令，systemd 就会自动把 `dockerd` 拉起来，导致半升级状态下出现不可控的半初始化。
+下面的校验假设当前版本和目标版本均支持 `--validate`，目标二进制已从核验过的软件包提取，且服务单元支持重载。目标程序只执行校验，不启动第二个守护进程访问同一数据目录。
 
 ```bash
-#!/usr/bin/env bash
 set -euo pipefail
-TARGET_VER="26.1.4-1"
-PKG_DIR="/opt/docker-pkg-cache"
-
-docker ps -q | wc -l
-systemctl stop docker.socket docker.service
-systemctl is-active containerd.service
-
-apt-get install -y --no-install-recommends \
-  "$PKG_DIR/docker-ce_${TARGET_VER}_amd64.deb" \
-  "$PKG_DIR/docker-ce-cli_${TARGET_VER}_amd64.deb"
-
-dockerd --validate --config-file=/etc/docker/daemon.json
-systemctl start docker.service
-docker info -f 'Ver={{.ServerVersion}} LiveRestore={{.LiveRestoreEnabled}}'
+cfg=/etc/docker/daemon.json
+new=/opt/engine-test/usr/bin/dockerd
+dockerd --validate --config-file="$cfg"
+"$new" --validate --config-file="$cfg"
+test "$(systemctl show docker.service -p CanReload --value)" = yes
+systemctl reload docker.service
+docker info --format 'version={{.ServerVersion}} live={{.LiveRestoreEnabled}}'
+test "$(docker info --format '{{.LiveRestoreEnabled}}')" = true
 ```
 
-### 5.3 恢复结果校验脚本
+Linux 上可以通过重载启用热恢复。重载信号发出和配置生效之间可能存在间隔。若检查未返回 `true`，应暂停安装，查看服务日志并再次核对运行值，不能将文件内容视为生效证明。
 
-升级完命令返回成功并不算过关，真正的验收指标是「容器主机 PID 零变化」。我用一段 Python 脚本读取升级前的 inspect 快照，与当前 daemon 状态做双向比对，顺便检查健康状态和 `RestartCount`。
+若服务不支持重载，需要结合实际启动方式选择受支持的配置加载方法。未经确认就重启仍未启用热恢复的守护进程，可能在正式升级之前就使容器停止。
 
-只要发现任意一个容器 PID 变化、重启计数增加或健康检查转红，脚本立即返回非零退出码并打印差异明细，触发人工决策是否执行回退，不给敷衍过关留空间。
+静态校验只能检查传入的配置和参数。服务单元额外传入的监听地址、套接字权限、挂载状态与插件可用性都需要在等价环境中验证。单独校验配置文件无法发现所有运行时冲突。
 
-```python
-import json, subprocess, sys, time
-before = json.load(open("/opt/docker-upgrade/containers_before.json"))
-ids = [c["Id"] for c in before]
-def snap():
-    raw = subprocess.check_output(["docker", "inspect", *ids], text=True)
-    return {c["Id"]: c for c in json.loads(raw)}
-time.sleep(10); after = snap()
-bad = []
-for o in before:
-    c = after.get(o["Id"], {})
-    st = c.get("State", {})
-    if st.get("Pid") != o["State"]["Pid"] or c.get("RestartCount", 1) > o["RestartCount"]:
-        bad.append(o["Id"][:12])
-if bad:
-    print("[FAIL]", bad); sys.exit(1)
-ver = subprocess.getoutput("docker info -f '{{.ServerVersion}}'")
-print(f"[OK] {len(before)} same PID; ver={ver}")
-```
+### 审查包版本与依赖
 
----
-
-## 六、多节点编排与灰度放量策略
-
-### 6.1 分批次灰度放量节奏
-
-36 节点的生产集群绝不允许一次性批量升级。我们通常拆成四波：第 0 波只动 1 台低风险灰度节点 `billing-07`，观察 30 分钟；第 1 波 3 台，观察 60 分钟；第 2 波 12 台；最后清理剩余 20 台。
-
-每一波放行前都配套明确的门禁指标：容器 PID 变动数必须为 0，网关 5xx 比例相对基线增量不超过 0.05%，P99 响应延迟波动不超过 10%，日志里不能出现 `OCI runtime`、`shim` 或 `overlay2` 报错。
-
-只有全部门禁绿灯后，编排脚本才允许开启下一波次，任何一项亮红灯都会立即冻结队列。
-
-### 6.2 并发控制与流量调度
-
-很多人把灰度节奏配得太激进，同一分钟内并发跑 4 台节点，结果 daemon 重启瞬间引发监控抖动或镜像拉取风暴。我的经验并发上限设为「同一可用区不超过 1 台、全局不超过 2 台」，确保最坏故障面不超过全集群的 5.6%。
-
-对于具备蓝绿能力的业务，即使 `containerd` 版本必须升级，也可以先通过负载均衡摘除旧节点权重，等待存量长连接自然排空到 30 秒以下，再执行全量升级，用切换成本换取绝对零业务中断。
-
-```yaml
-strategy: rolling_live_restore
-max_parallel_nodes: 2
-max_parallel_per_zone: 1
-freeze_ci_window_minutes: 10
-gates:
-  pid_diff_must_equal: 0
-  http_5xx_delta_limit_pct: 0.05
-  p99_latency_delta_limit_pct: 10
-  daemon_start_timeout_sec: 30
-auto_rollback_on:
-  container_exited: 1
-  daemon_not_ready_sec: 30
-  config_validate_failed: true
-waves:
-  - canary: 1
-  - cohort_1: 3
-  - cohort_2: 12
-  - cohort_3: 20
-```
-
-### 6.3 瞬时黑洞与异常拦截
-
-即使做到了容器零退出，控制面重启仍有 8～15 秒的 API 黑洞期：此时新容器拉起、健康探针回调或 CI 部署任务调用 `docker` 命令都会收到 socket 连接拒绝。如果不做重试保护，自动化系统可能误判节点死机并触发错误告警甚至强制重启机器。
-
-我们在发布控制器和巡检 Agent 里加了一层 3 次退避重试（间隔 3 秒、6 秒、10 秒），专门应对 `Cannot connect to the Docker daemon at unix:///var/run/docker.sock` 这类瞬时错误。
-
-下面这段真实控制台日志记录了一次 24.0.7 节点热升级的完整时序，整个 `dockerd` 停服窗口只有 22 秒，42 个容器 PID 全部保持原样。
-
-```text
-[01:42:01] [INFO] containers before upgrade: 42
-[01:42:01] [INFO] stop docker.socket docker.service -> active: containerd.service
-[01:42:03] [INFO] docker.service stopped (elapsed 2s)
-[01:42:21] [INFO] apt install docker-ce 26.1.4-1 done (elapsed 18s)
-[01:42:22] [INFO] dockerd --validate /etc/docker/daemon.json -> exit 0
-[01:42:26] [INFO] docker.service active (running), live-restore=true
-[01:42:28] [OK] 42 containers kept same PID; server: 26.1.4 true
-[01:42:28] [INFO] zero container restarts, daemon blackhole 22s
-```
-
----
-
-## 七、回退方案与版本锁定演练
-
-### 7.1 触发回退的硬指标
-
-上线前必须写清楚什么情况下不用争辩、立即回退。我的硬指标有四条：新 `dockerd` 启动后 30 秒内未进入 active；校验脚本发现任意容器退出或 PID 发生变化；业务 5xx 错误率持续 2 分钟超过 0.5%；新创建容器无法加入原本正常的 bridge 网络或端口映射失效。
-
-团队经常犯的错误是「先重启试试」或「手动改两行配置再看看」，结果把原本可 30 秒止血的窗口拖成十几分钟事故。硬指标一旦命中，值班工程师拥有直接执行回退脚本的授权，事后再补复盘。
-
-### 7.2 离线回滚标准动作
-
-因为升级前已经把旧版包和 `daemon.json` 备份在本地，回滚不需要等外网仓库或镜像同步。核心顺序和升级对称：先停 `docker.socket` 与 `docker.service`，恢复旧版配置文件，用离线包降级安装，校验通过后拉起旧版 `dockerd`。
-
-注意降级时要使用 `--allow-downgrades`（apt）或 `--oldpackage`（rpm），并且同样不要碰 `containerd`，这样回滚阶段既有容器 PID 依然不会改变。
+Debian 包版本可能包含纪元、上游版本、打包修订号和发行版标识。`docker version` 显示的服务端版本不能直接作为安装参数。引擎和客户端应分别从本机仓库索引中选择完整版本字符串。
 
 ```bash
-#!/usr/bin/env bash
 set -euo pipefail
-PKG_DIR="/opt/docker-pkg-cache"
-OLD_VER="24.0.7-1"
-BAK_DIR="/opt/docker-upgrade/$(ls -1t /opt/docker-upgrade | head -n 1)"
-
-systemctl stop docker.socket docker.service
-cp "$BAK_DIR/daemon.json.bak" /etc/docker/daemon.json
-apt-get install -y --allow-downgrades --no-install-recommends \
-  "$PKG_DIR/docker-ce_${OLD_VER}_amd64.deb" \
-  "$PKG_DIR/docker-ce-cli_${OLD_VER}_amd64.deb"
-
-dockerd --validate --config-file=/etc/docker/daemon.json
-systemctl start docker.service
-docker info -f 'Ver={{.ServerVersion}} LiveRestore={{.LiveRestoreEnabled}}'
-python3 /opt/docker-upgrade/verify_containers.py "$BAK_DIR/containers_before.json"
+dpkg-query -W docker-ce docker-ce-cli containerd.io
+apt-cache policy docker-ce docker-ce-cli containerd.io
+apt-cache madison docker-ce docker-ce-cli
+apt-mark showhold
+: "${ENGINE_VER:?set full docker-ce version}"
+: "${CLI_VER:?set full docker-ce-cli version}"
+apt-get -s --no-install-recommends install \
+  "docker-ce=$ENGINE_VER" "docker-ce-cli=$CLI_VER"
 ```
 
-### 7.3 版本锁定与周期演练
+模拟安装时要检查新增、升级、删除和保留的软件包，尤其是运行时及其依赖。若出现移除现有运行时、替换软件包来源或变更不相关系统组件的计划，应先拆分事务并重新评估兼容性。
 
-事故常源于服务器上的自动更新半夜升了 Docker 和 containerd。部署后必须立即锁版本：Debian 用 `apt-mark hold`，RHEL 用 `dnf versionlock add`，把核心包一起锁死。
+模拟模式不会实际执行软件包维护脚本，也不能预测所有更新钩子的动作。检查目标包中的安装前后脚本、服务单元变化和系统自动重启策略，才能判断安装过程中是否会额外停止服务。
 
-锁定后不是永远不升级，而是升级动作只能通过变更平台显式解锁、灰度验证、再次锁定完成闭环。同时我要求每季度在 1 台预发节点做一次「先升级再回退」双程演练，实测旧版包降级与容器 PID 连续性，确保预案不会只停留在文档里。
+采用套接字激活的环境还要检查 `docker.socket`。单独停止服务后，访问仍在监听的套接字可能触发服务启动；同时关闭套接字也不能阻止安装脚本显式启动服务。停止顺序取决于实际单元依赖。
 
-| 阶段 | 触发条件 | 动作 | 目标耗时 | PID 变化 |
-| --- | --- | --- | --- | --- |
-| 正常升级 | 门禁全绿 | 停服务并装新包 | ≤30 秒 | 0 |
-| 启动失败 | 30 秒未就绪 | 恢复旧配置旧包 | ≤45 秒 | 0 |
-| PID 异常 | 任一容器退出 | 切离线包降级 | ≤45 秒 | 可能重建 |
-| 跨版本 | 错误率 >0.5% | 切旧节点承接 | ≤60 秒 | 摘流切换 |
-| 季度演练 | 维护窗口 | 升级后执行回退 | ≤5 分钟 | 0 |
+## 四、建立可比较的容器与请求基线
 
----
+### 估算各分区空间
 
-## 八、六个高频坑与上线检查清单
+从 `DockerRootDir` 定位 Docker 数据目录，再单独核对运行时数据、包缓存、系统日志和业务卷的挂载点。使用 `df -h` 查看容量，使用 `df -i` 检查剩余索引节点，避免只统计根分区。
 
-### 8.1 六个高频踩坑复盘
+假设同一分区临时需要保存 600 MiB 软件包，解包峰值另需 900 MiB，日志按每分钟 20 MiB 增长，维护窗口为 15 分钟。三项同时存在时，预计新增占用为 `600 + 900 + 20 × 15 = 1800 MiB`。
 
-汇总三年踩过的生产事故，真正引发中断的多是细节疏忽，建议直接纳入变更守则：
+若软件包缓存位于独立分区，缓存分区单独承担 600 MiB，另一个分区承担其余 1200 MiB。还需要为异常重试、原有业务写入和文件系统保留空间留出余量，不能把估算值直接当作放行阈值。
 
-| 序号 | 高频坑 | 典型现象 | 根因 | 解法 |
-| --- | --- | --- | --- | --- |
-| 1 | 顺带升 containerd | 容器成批退出 | 重启切断 shim 链路 | 干跑查差异，跨版本摘流 |
-| 2 | 未关 docker.socket | 中途被提前拉起 | socket 激活半升级 daemon | 同时关 socket 与服务 |
-| 3 | 配置含废弃字段 | 新进程拒绝启动 | 校验规则更严格 | 新二进制预跑校验 |
-| 4 | 误信热恢复全生效 | 新容器端口失效 | 旧规则不自动重载 | 禁热改后端、冻结会话 |
-| 5 | 磁盘余量不足 | 启动超时无响应 | 元数据扫描写满盘 | 预留 30GB 并设门禁 |
-| 6 | 未锁版本半夜自升 | 凌晨突发重启 | 系统自动更新触发 | hold 或 versionlock |
+### 固定实例集合与身份
 
-### 8.2 上线前检查清单
+采集前暂停目标节点的自动扩缩容、定时重建和镜像构建。短时任务自然结束会改变容器集合，因此示例限定为只运行常驻服务的演练主机，并要求基线与预期部署清单一致。
 
-正式执行前逐项核对，全部打勾才进入下一波灰度：
+下例在 Bash 中定义快照函数。按完整容器标识排序，每个实例输出一行，仅保留比较所需字段。两次枚举之间若有容器消失，检查命令失败，整次采集应作废。
 
-| 检查项 | 确认方式 | 通过标准 | 责任人 |
+```bash
+set -euo pipefail
+export LC_ALL=C
+snapshot() {
+  local ids id fmt
+  ids=$(docker ps --no-trunc -q | sort) || return 1
+  [[ -n "$ids" ]] || return 1
+  fmt='{{.Id}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt}}'
+  fmt+=' {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
+  while IFS= read -r id; do
+    docker inspect --type container --format "$fmt" "$id" || return 1
+  done <<< "$ids"
+}
+before=$(snapshot)
+printf '%s\n' "$before"
+systemctl show containerd.service -p InvocationID
+```
+
+启动时间可以辅助识别进程号复用。重启计数提供另一条线索，但手工启停、容器替换和策略触发的重启并不一定留下相同的计数变化。完整标识不同意味着对象已经更换，即使容器名称未变。
+
+`none` 表示容器没有可供读取的健康检查状态，不等于健康。对于配置了检查的容器，基线应已进入 `healthy`；对于没有检查的容器，则需要确认能够通过外部接口判断应用可用性。
+
+快照是顺序读取的结果，不是内核提供的原子视图。可在升级前连续采集两次，若集合或关键字段仍在变化，应先排查自动化任务和应用自身的重启行为，再确定观察起点。
+
+### 设置独立的请求探测
+
+从另一台主机分别访问目标节点和负载均衡入口。节点探测用于识别单机异常，入口探测用于判断外部影响。只访问入口时，其他副本可能接收全部流量，掩盖目标节点的故障。
+
+假设演练服务提供只读的 `/ready` 接口，正常时返回 HTTP 200，响应正文为 `ready`。下面的 Bash 示例在每次请求结束后等待一秒，记录开始时间、客户端退出码、状态码、耗时和正文校验结果。
+
+```bash
+url=${PROBE_URL:?set readiness URL}
+for ((i=1; i<=120; i++)); do
+  start=$(date -u +%FT%T.%3NZ)
+  rc=0
+  result=$(curl -sS --connect-timeout 1 --max-time 2 \
+    -w $'\n%{http_code} %{time_total}' "$url") || rc=$?
+  body=${result%$'\n'*}
+  meta=${result##*$'\n'}
+  match=no
+  [[ $body == ready ]] && match=yes
+  printf '%s seq=%d rc=%d status_time=%s body_ok=%s\n' \
+    "$start" "$i" "$rc" "$meta" "$match"
+  sleep 1
+done
+```
+
+每次调用独立的客户端进程，主要覆盖新连接建立路径。接口若使用虚拟主机或 TLS，直连测试还需保持正确的主机名和证书校验，可通过 `curl --resolve` 将服务域名映射到指定节点地址。
+
+循环间隔包含请求耗时，因此 120 次探测不等于精确覆盖 120 秒。观察应从安装前开始，持续到接管与业务验证完成。若升级时间超过采样长度，应延长采集，并单独标记没有覆盖的时段。
+
+长连接需要另一组测试。可在升级前建立持续会话，以固定间隔发送带序号的心跳，记录应答序号、等待时间和重连次数。自动重连后请求成功，仍应记为原连接中断。
+
+## 五、执行补丁升级并核实重新接管
+
+### 限定安装事务范围
+
+以下安装片段仅适用于已经验证软件包维护脚本会完成所需服务重启的隔离节点。沿用基线采集的 Bash 会话及已核定的版本变量，保持仓库索引与模拟阶段一致，并在确认提示处复核实际事务。
+
+```bash
+set -euo pipefail
+: "${before:?missing baseline}"
+: "${ENGINE_VER:?missing engine version}" "${CLI_VER:?missing CLI version}"
+test "$(docker info --format '{{.LiveRestoreEnabled}}')" = true
+start=$(date --iso-8601=seconds)
+apt-get --no-install-recommends install \
+  "docker-ce=$ENGINE_VER" "docker-ce-cli=$CLI_VER"
+systemctl is-active docker.service
+systemctl show containerd.service -p InvocationID
+dpkg-query -W docker-ce docker-ce-cli containerd.io
+docker info --format 'server={{.ServerVersion}} live={{.LiveRestoreEnabled}}'
+```
+
+磁盘上的软件包已更新，并不代表服务正在运行目标版本。若服务端仍报告旧版本，应核对进程启动时间、实际可执行文件及维护脚本输出。若安装已完成重启，则没有必要再执行一次无条件重启。
+
+当服务状态为 `active` 而管理请求超时时，可从宿主机独立查看 `journalctl -u docker.service -u containerd.service --since "$start"`。结合时间顺序区分套接字尚未就绪、连接运行时失败和加载容器元数据失败。
+
+安装命令中途失败时，软件包可能已解包但尚未配置完成。此时先通过 `dpkg --audit` 与已安装版本确认事务停留的位置。盲目重复安装可能再次触发维护脚本，使原本可辨认的故障顺序发生变化。
+
+### 解释快照差异
+
+待管理接口能够稳定返回结果后，在原 Bash 会话中再次调用快照函数。示例将任何差异视为暂停条件，而非自动降级条件。若会话已结束，必须使用已留存的原始基线，不能以升级后状态替代。
+
+```bash
+after=$(snapshot)
+if ! diff -u <(printf '%s\n' "$before") <(printf '%s\n' "$after"); then
+  printf '%s\n' 'Snapshot changed; pause rollout.' >&2
+  exit 1
+fi
+printf '%s\n' "$after" | awk '
+  NF != 6 || $2 != "running" || $3 <= 0 {bad=1}
+  $6 != "healthy" && $6 != "none" {bad=1}
+  END {exit bad ? 1 : 0}'
+```
+
+| 观察结果 | 可以得出的结论 | 仍需验证的内容 |
+| --- | --- | --- |
+| 标识相同，启动时间变化 | 同一容器出现了新的启动记录 | 退出原因、应用恢复与请求损失 |
+| 名称相同，完整标识变化 | 容器已被替换 | 编排动作、挂载卷与网络别名 |
+| 进程号相同，健康状态异常 | 采样时进程存在但健康检查未通过 | 检查命令输出、依赖连接和日志阻塞 |
+| 快照一致，入口请求失败 | 快照无法解释请求故障 | 节点直连、转发规则与上游超时 |
+| 节点可访问，管理接口缺少实例 | 服务响应与管理视图不一致 | 实际监听进程、运行时任务与数据目录 |
+
+若容器健康状态在接管后短暂显示 `starting`，应根据配置中的启动宽限期、检查间隔和超时重新采样。状态恢复后仍需保留首次差异，用于判断监测缺口是否与实际请求失败重叠。
+
+### 验证新增资源的能力
+
+只读取既有容器信息无法证明新运行时能正常创建任务。可在隔离节点使用已经缓存、按摘要固定的测试镜像，创建带唯一名称的短时容器，检查退出码和预期输出，避免拉取网络影响判断。
+
+对依赖桥接网络的服务，还需要让测试实例加入专用测试网络，通过服务别名解析另一个测试容器，再从外部访问预留的映射端口。名称解析、容器间转发与宿主机端口发布分别覆盖不同链路。
+
+若存量连接正常而新连接失败，应区分已有连接跟踪记录与新流量经过的转发规则。检查监听地址、路由、地址族及实际防火墙后端，不宜仅凭某条规则存在就判定整条访问路径可用。
+
+测试结束后只清理本次创建的容器和网络。若创建请求超时，先按唯一名称或测试标签查询资源是否已存在。客户端超时并不能证明服务端没有完成创建，重复提交可能产生名称冲突。
+
+## 六、用请求数据确定灰度批次
+
+### 区分三种观察时间
+
+管理接口不可用时间、原实例失去服务能力的时间和入口请求失败时间各有独立定义。记录同一时区的时间戳，并确认采集端时钟偏差。计算单次调用耗时时，优先采用客户端测得的持续时间。
+
+假设管理探测在第 0 秒成功，第 2、4、6 秒失败，第 8 秒重新成功。若每次采样近似瞬时且只有一段连续故障，故障覆盖第 2 秒到第 6 秒，持续时间至少约 4 秒，至多约 8 秒。
+
+第 8 秒是首次观测到恢复的时间，不是精确恢复时刻。若失败来自客户端超时，一次探测本身也占用时间，需保留发送与结束时间。若存在多次短故障，上述单区间估计不再适用。
+
+### 计算失败率与尾延迟
+
+假设升级前后各有 20000 次请求，基线失败 10 次，升级窗口失败 24 次。两组失败率分别为 0.05% 和 0.12%，增加 0.07 个百分点，相对增幅为 140%。两种表达的分母不同。
+
+若演练约定失败率增量不得超过 0.05 个百分点，则允许的上限为 0.10%，对应 20 次失败。示例中的 24 次已超过该上限。这个条件用于决定是否继续扩批，不能作为零失败的证明。
+
+请求总数应包含未收到 HTTP 响应的连接失败与超时。若同一次尝试同时出现正文不匹配和非成功状态码，失败总数只能增加一次。按逻辑请求统计时，还需把重试关联到原始请求标识。
+
+延迟比较也需要统一口径。假设基线 P99 为 180 毫秒，升级窗口为 216 毫秒，则相对增幅为 `(216 - 180) ÷ 180 = 20%`。若超时请求未进入延迟统计，还要单独展示超时比例。
+
+多节点的 P99 不能直接取算术平均。可按相同边界合并直方图桶后重新估算分位数，或对原始样本合并排序。低流量节点还应单独展示样本数量，防止少数请求决定整段窗口的结论。
+
+### 从剩余容量推算并发
+
+假设有 8 台等容量节点，每台在满足延迟目标时可以处理每秒 500 次请求，峰值为每秒 2700 次请求。若要求维护期间仍能额外承受一台节点失效，至少需要 6 台节点实际承担流量。
+
+并发维护上限为 `8 - ⌈2700 ÷ 500⌉ - 1 = 1` 台。即使热恢复预计能保留全部进程，容量评估仍按维护节点完全不可用计算，避免将待验证的行为作为冗余条件。
+
+这个结果假设流量均匀分配。若长连接集中在某个节点，或某个可用区只剩单一副本，还需按分区和服务分别核算。对有仲裁要求的存储集群，还应满足最小投票成员数量。
+
+首批节点应覆盖具有代表性的日志量、网络模式和挂载类型。后续批次只有在上一批恢复完整容量、异常请求得到解释且管理操作通过后才能开始，不能仅依据固定等待时间推进。
+
+## 七、按故障类型选择恢复与回退方案
+
+### 先隔离影响再修复
+
+异常节点仍能处理部分请求时，可以先停止分配新连接，再观察活跃会话和在途事务。负载均衡权重降为零不会自动结束旧连接，也不会停止后台消费者取走消息，后者需要独立的暂停机制。
+
+当管理接口失效而应用仍可访问时，应先从宿主机确认进程、监听端口和挂载点。直接在另一台节点启动同名服务可能使两个消费者同时工作，或者使两个写入者指向同一个共享卷。
+
+| 失败位置 | 优先检查 | 恢复路径 | 恢复后验证 |
 | --- | --- | --- | --- |
-| 热恢复落盘 | 检查 daemon.json | 为 true 且预检通过 | 运维 |
-| 离线回滚包 | 核对版本与校验和 | 新旧包均在本地 | 发布负责人 |
-| containerd 判定 | 干跑依赖分析 | 不重启或已摘流 | 架构师 |
-| 基线快照 | 跑采集脚本 | inspect 已留档 | 值班 SRE |
-| CI 冻结 | 核对发布策略 | 禁建容器且重试 3 次 | 研发 |
-| 门禁与回滚授权 | 核对阈值脚本 | 可一键触发降级 | 主管 |
-| 版本锁定 | 确认锁包命令 | 演练后立即锁定 | 系统管理员 |
+| 新守护进程拒绝配置 | 错误字段与启动参数冲突 | 恢复兼容配置并重新校验 | 配置生效值和服务端版本 |
+| 软件包安装中断 | 解包状态与依赖完整性 | 在隔离状态下完成已验证的修复事务 | 包数据库与进程版本一致 |
+| 守护进程无法接管旧任务 | 运行时端点、数据目录和存量进程 | 恢复原连接条件或受控迁移 | 无重复实例且任务可管理 |
+| 新建容器网络异常 | 端口冲突、转发与防火墙策略 | 保持摘流并恢复原网络配置 | 新旧连接及访问限制 |
+| 持久状态已不兼容 | 元数据格式、卷与应用写入记录 | 切换到兼容节点或按一致性点恢复 | 数据校验和写入归属 |
 
-总结来说，Docker 平滑升级的核心不是背命令，而是把 `systemctl restart docker` 拆成可控的版本边界、进程隔离、PID 零变化验证与离线回退闭环。隔离住 `containerd`、前置配置校验、把回退包提前落地，就能做到真正可测可回退的零中断升级。
+配置不兼容时，恢复已验证的配置可能比更换软件包更直接。若故障来自磁盘空间耗尽或数据目录未挂载，降级软件包不会消除原因，反而可能引入新的写入需求。
+
+### 验证离线降级条件
+
+离线回退需要准备与发行版、体系结构匹配的旧版软件包及其依赖，并记录来源、完整版本和可信摘要。只对本地文件计算摘要可以发现后续变化，却不能单独证明文件来自可信仓库。
+
+在与目标节点状态一致的隔离副本中断开仓库访问，使用本地包路径演练依赖解析、降级和服务启动。使用 APT 时可通过 `--no-download` 限制下载，检查是否仍有未缓存的依赖。
+
+`--allow-downgrades` 只是允许包管理器在相应条件下执行降级，不会将新版写过的磁盘格式转换回旧版。若缺少向后兼容依据，应保留现有状态并切换节点，不宜让旧守护进程直接打开原数据目录。
+
+演练需要覆盖新版实际创建过镜像、容器和网络后的状态。只在安装完成但尚未使用新版功能时降级，可能漏掉首次写入才触发的元数据变化。旧版能够启动也不代表所有资源都可再次使用。
+
+### 区分配置恢复与数据恢复
+
+容器检查结果可以描述挂载源、目标路径和运行参数，却不包含卷内的业务记录。数据库恢复还依赖一致性快照、事务日志和应用版本。正在写入的数据目录不能简单视为同一时刻的完整副本。
+
+假设数据库一致性快照位于 10:00，切换发生在 10:12，连续日志只能重放到 10:10。若没有其他可用副本，最后两分钟的已确认写入可能无法恢复。旧版 Docker 软件包不能填补这段数据缺口。
+
+恢复前还需核对外部系统是否已消费相应事件。例如数据库回到早期状态，而消息队列仍保留已发送的通知，重新执行任务可能产生重复事件。可依据业务唯一键和处理记录进行对账。
+
+### 记录恢复时间与版本约束
+
+恢复时长应按实际关键路径计算。假设摘流、包恢复、服务启动和业务验证依次耗时 15、40、20、25 秒，则节点恢复需要 100 秒。若摘流后其他副本已正常承接请求，外部故障时长可能明显更短。
+
+自动更新策略应与演练版本保持一致。使用 `apt-mark hold` 时，需记录锁定范围、解除条件及安全更新检查时间。长期锁定运行时会延迟补丁安装，版本控制本身不能替代漏洞修复。
+
+最终记录应列出目标版本、实际运行版本、容器身份差异、管理接口失败区间、请求样本数、超时数和长连接重连次数。未采集到的指标应标为未知，不计入成功样本。
+
+如果观测窗口内没有失败，准确表述是“在指定入口、负载和采样范围内未观察到请求中断”。容器进程连续、管理接口恢复和业务请求成功分别需要对应证据，任何一项都不能代替另外两项。

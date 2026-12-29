@@ -1,431 +1,428 @@
 # Docker Entrypoint 与 CMD 踩坑实战：参数透传与信号接管
 
-> 去年双十一压测前，一次看似普通的镜像升级让核心网关的滚动发布卡住整整二十分钟。
-> 新 Pod 明明早已通过启动探针，却在收到 SIGTERM 后毫无反应，最终熬满宽限期被内核强杀，线上出现成片 502。
-> 排查下来，问题既不在 Java 业务代码，也不在网络代理，而是 Dockerfile 里少写了一个 exec，多包了一层 shell。
-> 这篇文章结合我踩过的四类真实故障，把 ENTRYPOINT、CMD 的参数合并规则和 PID 1 信号接管彻底讲清楚。
+同一个镜像，默认启动能读到配置文件，增加一个调试选项后却找不到配置。假设配置路径来自 `CMD`，而调试选项写在镜像名之后，原因就可以从参数列表推导出来：新列表替换了整组默认参数，原来的路径没有传给程序。
 
-## 一、一次滚动更新卡死二十分钟
+另一个独立问题出现在停止容器时。程序即使收到了完整参数，也未必是容器运行时发送停止信号的目标。即使信号送达，程序也可能在请求完成前退出。
 
-### 1.1 滚动发布为何删不掉旧 Pod
+以下示例限定为 Linux 容器、独立 PID 命名空间和宿主端的 POSIX shell。启动阶段以程序收到的参数数组为准，停止阶段分别检查信号接收、业务清理和进程退出。三种事件需要不同的证据。
 
-那天升级的是支付前置网关，Deployment 配置了 12 个副本和滚动更新策略 `maxUnavailable: 0`。
-新镜像推送后，新 Pod 陆续 Ready，但当 K8s 开始缩容旧 Pod 时，旧 Pod 的状态却一直停在 `Terminating`。
-等待了大约十分钟，Deployment 触发了 `progressDeadlineExceeded`，平台告警连响两轮，整个发布窗口被硬生生拖满二十分钟。
+## 一、从参数数组推导实际启动命令
 
-我赶紧连上节点查看 `kubectl describe pod`，事件里写得很清楚：容器收到 `SIGTERM` 后没有退出，直到 `terminationGracePeriodSeconds` 到期才触发 `SIGKILL`。
-期间旧 Pod 的 readiness 也没及时摘除，负载均衡仍然把一部分请求打到正在关闭的实例上，导致用户侧短暂报错。
-按理说网关业务自己实现了 ShutdownHook，释放耗时不过 1.2 秒，怎么会完全不响应退出信号？
+### 固定入口与默认参数
 
-### 1.2 三处配置叠加的连锁反应
+镜像配置中的 `Entrypoint` 和 `Cmd` 可以看成两个有序列表。前者通常指定程序和固定选项，后者提供允许整体替换的默认值。两个列表合并后，第一个元素指明要启动的程序，其余元素按顺序传入。
 
-进入容器执行 `ps -ef` 一看，进程树瞬间让我明白了原因：PID 1 是 `/bin/sh -c java $JAVA_OPTS -jar /app/gateway.jar`。
-业务 Java 进程其实是 PID 8，而 `/bin/sh` 作为 PID 1 并不会把收到 `SIGTERM` 自动转发给子进程，它自己又忽略了 PID 1 默认不处理的终止信号。
-这背后其实是三处配置叠加的结果：基础镜像自带一段 `ENTRYPOINT ["/docker-entrypoint.sh"]` 却没写 `exec`；业务镜像用 shell 形式覆盖了 `CMD`；K8s 又只给了 `args` 没传 `command`。
+例如，假设入口为 `["report", "render"]`，默认参数为 `["--config", "/etc/report.yml"]`。执行 `docker run report:demo --verbose` 时，程序接收子命令 `render` 和选项 `--verbose`，并不接收配置路径。
 
-## 二、两种指令形态的本质差异
+如果配置路径必须保留，可以把它移入固定入口，或者让应用在没有显式路径时读取约定位置。两种设计仍有区别：前者可能产生重复选项，后者允许应用按配置优先级选取单一来源。
 
-### 2.1 裸命令执行与壳解析对比
+没有入口时，默认列表还负责指定程序。此时仅传入 `--verbose`，运行时就会尝试把它当作可执行文件名。应用尚未开始解析选项，故障也就不属于应用的参数校验阶段。
 
-Dockerfile 中的 `ENTRYPOINT` 和 `CMD` 都支持两种写法：shell 形式（不带方括号）和 exec 形式（JSON 数组）。
-写成 `CMD java -jar app.jar` 时，Docker 会把它改造成 `/bin/sh -c "java -jar app.jar"` 再执行。
-这种写法天然支持环境变量展开、管道和重定向，适合调试，但代价是永远多套一层 shell，进程信号与退出码都会经过壳中转，极易出问题。
+### 用数组观察参数边界
 
-写成 `CMD ["java", "-jar", "app.jar"]` 时，Docker 通过 `execve` 直接拉起目标二进制，进程号通常就是容器的主进程。
-不过 exec 形式没有 shell 帮你解析 `${PORT}`、`$JAVA_OPTS` 这类变量，也不支持 `&&` 串联命令。
-如果写成 `["sh", "-c", "exec java $JAVA_OPTS -jar /app.jar"]`，则能兼得环境变量展开和 `exec` 接管进程号，这也是我推荐给多数服务的折中写法。
-
-### 2.2 变量展开失败的真实案例
-
-我们在向一版 Go 服务加 JVM 内存参数时，曾写过下面这段 Dockerfile：`ENTRYPOINT ["java", "-Xmx${MAX_HEAP}", "-jar", "/app.jar"]`。
-容器启动立刻报错 `Invalid initial heap size: -Xmx${MAX_HEAP}`，因为 Docker 在镜像构建阶段就会解析 exec 数组，运行时环境变量根本没做替换。
-后来我们把它改成通过入口脚本读取环境变量，再使用 `exec` 启动真正的业务进程，问题迎刃而解。
-
-对比下面三种写法的差异，能直观看出壳层带来的副作用。
-
-```dockerfile
-# 反例 1：shell 形式，PID 1 是 /bin/sh，不转发 SIGTERM 且忽略退出信号
-FROM eclipse-temurin:21-jre-jammy
-COPY target/gateway.jar /app/gateway.jar
-CMD java $JAVA_OPTS -jar /app/gateway.jar
-
-# 反例 2：exec 形式但直接引用未解析的环境变量，启动直接失败
-# ENTRYPOINT ["java", "-Xmx${MAX_HEAP}", "-jar", "/app/gateway.jar"]
-
-# 推荐写法：由入口脚本完成变量拼装与预检，最后用 exec 交棒给 PID 1
-FROM eclipse-temurin:21-jre-jammy
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-COPY target/gateway.jar /app/gateway.jar
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["java", "-jar", "/app/gateway.jar"]
-```
-
-| 写法类型 | 示例 | PID 1 是谁 | 环境变量展开 | 信号接收与转发 |
-| --- | --- | --- | --- | --- |
-| Shell 形式 | `CMD java -jar app.jar` | `/bin/sh -c` | 支持 | 默认不转发，极易吞信号 |
-| 纯 Exec 形式 | `CMD ["java","-jar","app.jar"]` | `java` 进程 | 不支持，字面量 | 直接接收，优雅退出可靠 |
-| Sh-C 加 Exec | `CMD ["sh","-c","exec java $OPTS -jar app.jar"]` | `java` 进程 | 支持 | 经 exec 替换后可靠 |
-| 入口脚本加 Exec | `ENTRYPOINT ["/entrypoint.sh"]` | `java` 进程 | 支持且可预检 | 推荐用于生产镜像 |
-| 未加 Exec 的脚本 | 脚本末尾写 `"$@"` 不加 exec | 脚本解释器 | 支持 | 解释器截留信号，子进程收不到 |
-
-## 三、参数透传与覆盖规则拆解
-
-### 3.1 默认参数与运行期覆盖表
-
-Dockerfile 里可以同时定义 `ENTRYPOINT` 和 `CMD`，前者定义可执行入口，后者定义默认参数。
-在 Kubernetes 中，YAML 的 `command` 字段覆盖镜像的 `ENTRYPOINT`，`args` 字段覆盖镜像的 `CMD`。
-很多人记混字段对应关系，尤其是仅配置 `args` 时，镜像原有的 `ENTRYPOINT` 依然会生效，这既是透传入口脚本的基础，也是配置打架的源头。
-
-最危险的组合是镜像里写了 `ENTRYPOINT ["/entrypoint.sh"]` 且脚本末尾写 `exec "$@"`，同时在 K8s 里传了 `command: ["java", "-jar", "/app.jar"]`。
-此时 `command` 直接顶替了 `/entrypoint.sh`，脚本里的初始化、权限切换和环境变量校验全部被跳过，只保留了 `args` 拼在后面。
-因此我们在团队规范中明确：只要用了入口脚本，K8s 里只准通过 `args` 传参，禁止随意覆盖 `command`。
-
-### 3.2 组合矩阵的八种结果验证
-
-把镜像里的 `ENTRYPOINT`/`CMD` 与 K8s 的 `command`/`args` 全部四种来源组合起来，实际只有下面的几种最终命令形态。
-
-| 镜像 ENTRYPOINT | 镜像 CMD | K8s command | K8s args | 最终执行命令 |
-| --- | --- | --- | --- | --- |
-| 有 | 有 | 空 | 空 | ENTRYPOINT + CMD 默认参数 |
-| 有 | 有 | 空 | 有 | ENTRYPOINT + K8s args（覆盖 CMD） |
-| 有 | 有 | 有 | 空 | K8s command（ENTRYPOINT 与 CMD 均被丢弃） |
-| 有 | 有 | 有 | 有 | K8s command + K8s args |
-| 无 | 有 | 空 | 空 | CMD 原样执行 |
-| 无 | 有 | 空 | 有 | 仅执行 K8s args，容易报可执行文件找不到 |
-| 有 | 无 | 空 | 空 | 只执行 ENTRYPOINT，可能缺少必要参数 |
-| 有 | 无 | 空 | 有 | ENTRYPOINT + K8s args |
-
-一次误配置让我们把 `command` 错写成只传参数数组，最终命令变成拿 `args` 当程序名去执行，Pod 立刻 `CrashLoopBackOff`。
-排查这种问题无需反复重启，直接看进程树和 `docker inspect` 输出就能一眼定位。
-
-```text
-# 故障容器内：ps -ef 输出
-PID   PPID  CMD
-1     0     /bin/sh -c java -Xmx2g -jar /app/gateway.jar
-8     1     java -Xmx2g -jar /app/gateway.jar
-
-# 修复容器内：ps -ef 输出（入口脚本使用 exec "$@" 后）
-PID   PPID  CMD
-1     0     java -Xmx2g -jar /app/gateway.jar
-
-# 检查最终合并后的 Entrypoint 与 Cmd
-docker inspect -f 'ENTRYPOINT={{json .Config.Entrypoint}} CMD={{json .Config.Cmd}}' gateway:v2.4
-```
-
-## 四、进程一号与信号转发陷阱
-
-### 4.1 一号进程的特殊内核语义
-
-在 Linux 中，PID 1 和普通进程遵循不同的信号规则：如果某个终止信号没有被显式注册处理函数，内核会默认拦截并丢弃它。
-这就是为什么在宿主机上对 init 进程发 `SIGTERM` 常常没反应，而在容器里 `/bin/sh` 成为 PID 1 时，同样会忽略 `SIGTERM`。
-容器运行的本质是隔离命名空间加上独立的进程树，容器里的 PID 1 是被宿主机 runtime 放在新 PID 命名空间里的第一个进程。
-
-除了信号忽略，PID 1 还承担着“回收孤儿进程”的责任。
-普通进程退出时，子进程会被托管给 PID 1，由它调用 `waitpid` 清理僵尸进程。
-如果某个精简镜像里的业务程序或 shell 没做回收，容器跑久了就会堆积一大堆 `<defunct>` 僵尸进程，最终耗尽进程表上限。
-
-顺便补充一个容易被忽略的 Dockerfile 指令：`STOPSIGNAL` 默认是 `SIGTERM`，但部分老中间件依赖 `SIGINT` 或 `SIGQUIT` 才触发优雅退出。
-如果业务确实如此，应显式在 Dockerfile 中声明 `STOPSIGNAL SIGQUIT`，而不是让编排平台发错信号后干等超时。
-
-### 4.2 信号被吞与僵尸进程成因
-
-我们第一个故障的完整链路正是如此：`kubelet` 向容器 PID 1 发送 `SIGTERM`，Shell 忽略了该信号。
-真正的 Java 进程在 PID 8，压根没收到终止通知，继续正常处理请求，但 K8s 侧已经认为 Pod 进入终止态并准备摘除端点。
-30 秒宽限期一到，runtime 向整个 cgroup 发 `SIGKILL`，所有连接被硬切断，正在写数据库的事务回滚并抛出连接重置异常。
-
-更糟糕的是，网关上游的负载均衡器在摘除 Endpoint 时存在数秒传播延迟，如果旧实例已经停止监听端口却没完成连接排空，两股流量就会在毫秒级窗口内正面碰撞，形成肉眼可见的尖刺型报错。
-后来我们复盘日志时发现，每次滚动更新都会伴随几十条 `Broken pipe` 和 `Upstream prematurely closed connection`，原因正是停机阶段缺少对信号的正确收敛。
-
-我画了一张容器启停全流程的时序图，展示参数透传和信号传播的正确路径与错误路径。
-
-```mermaid
-sequenceDiagram
-    participant K8s as K8s kubelet
-    participant P1 as Container PID 1
-    participant App as App Process
-    K8s->>P1: 启动 ENTRYPOINT + CMD/args
-    alt 错误：未用 exec 的 shell 包装
-        P1->>App: fork 子进程（PID 2+）
-        K8s->>P1: 发送 SIGTERM
-        P1-->>K8s: 忽略信号，不转发
-        K8s->>App: 宽限期满后发送 SIGKILL
-        Note over App: 连接被强断，产生 502
-    else 正确：exec 替换或 tini 转发
-        P1->>App: exec 替换自身，App 成为 PID 1
-        K8s->>P1: preStop 完成并发送 SIGTERM
-        P1->>App: 业务收到 SIGTERM，关闭线程池
-        App-->>K8s: 优雅退出，返回码 0 或 143
-    end
-```
-
-Linux 信号语义在容器里需要精确区分，我把高频信号整理成对照表。
-
-| 信号名称 | 数值 | 容器常见发送方 | 默认处理行为 | 工程注意点 |
-| --- | --- | --- | --- | --- |
-| SIGTERM | 15 | K8s 停 Pod、docker stop | PID 1 若未注册会被忽略 | 应用必须显式注册并退出 |
-| SIGINT | 2 | 交互式 Ctrl+C、调试会话 | PID 1 若未注册会被忽略 | 本地验证易与线上不一致 |
-| SIGQUIT | 3 | Nginx 优雅退出、手动杀进程 | 不同程序语义不同 | 用前确认应用是否支持 |
-| SIGHUP | 1 | 重载配置、终端断连 | 未处理时可能直接终止 | 作为热重载信号需三思 |
-| SIGKILL | 9 | 宽限期满后强制执行 | 无法捕获、无法转发 | 对应退出码 137，连接必断 |
-| SIGCHLD | 17 | 子进程退出通知 | 需 PID 1 收割防止僵尸 | 自写入口脚本通常不处理 |
-
-## 五、优雅停机的全链路配置实践
-
-### 5.1 使用 Exec 指令切换进程
-
-解决壳层截留最直接的办法，就是在入口脚本的最后一行使用 `exec "$@"`。
-`exec` 会用后面的命令替换当前 shell 进程本身，PID 保持不变，原本是 PID 1 的 shell 直接变成目标业务进程。
-此时所有环境变量、预检逻辑已经执行完毕，而真正接收信号的变成了业务程序，信号转发链路为零损耗。
-
-需要注意，如果脚本里需要切换非 root 用户，常见写法是安装 `gosu` 后用 `exec gosu appuser "$@"`。
-不要使用 `su - appuser -c "$*"`，这种写法既会再套一层 shell，还会破坏参数边界，遇到带空格或引号的参数时瞬间翻车。
-
-### 5.2 轻量初始化工具的选择
-
-如果镜像里运行的是多个后台进程，或者业务程序确实无法自己写信号处理逻辑，可以引入专门的容器 init 工具。
-Docker 自带 `--init` 参数会注入内置的 tini 作为 PID 1；Kubernetes 下则可以在镜像里显式安装 `tini` 或 `dumb-init` 放到 ENTRYPOINT 最前面。
-常见的 Python 服务也可以自己捕获 SIGTERM 并优雅清理连接池，Nginx 则需要配合 `daemon off` 防止后台化导致主进程退出。
-
-```python
-import signal
-import sys
-import time
-
-running = True
-
-def handle_signal(signum, _frame):
-    global running
-    print(f"[shutdown] received signal {signum}, draining...", flush=True)
-    running = False
-
-signal.signal(signal.SIGTERM, handle_signal)
-signal.signal(signal.SIGINT, handle_signal)
-
-# 模拟主循环处理请求，直到收到信号后完成排空
-for i in range(300):
-    if not running:
-        break
-    time.sleep(0.1)
-
-print("[shutdown] clean exit", flush=True)
-sys.exit(0)
-```
-
-对于 Nginx 反向代理容器，下面这组配置能保证它被正确接管且优雅关闭长连接。
-
-```nginx
-server {
-    listen 8080;
-    server_name _;
-    keepalive_timeout 15s;
-
-    location /healthz {
-        access_log off;
-        return 200 "ok\n";
-    }
-
-    location / {
-        proxy_pass http://backend_app:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_read_timeout 60s;
-    }
-}
-
-# 主配置 http 块或顶层需声明：
-# daemon off;
-# pid /dev/null;
-# worker_shutdown_timeout 20s;
-```
-
-不同进程接管方案的取舍如下，团队可以根据基础镜像体积与并发特性选择。
-
-| 方案 | 额外体积 | 僵尸回收 | 信号转发能力 | 适用场景 |
-| --- | --- | --- | --- | --- |
-| 入口脚本 `exec "$@"` | 几乎为 0 | 由最终业务进程负责 | 完美替换 PID 1 | 单主进程服务（最推荐） |
-| tini / docker run --init | 约 20～40KB | 自动 waitpid 回收 | 完整转发并透传退出码 | 需要可靠 init 又不想改应用 |
-| dumb-init | 约 50KB | 自动回收子进程 | 完整转发且信号语义清晰 | 含多说明脚本的镜像 |
-| s6-overlay | 约 1～3MB | 完整进程监督 | 支持多进程与自动拉起 | 单容器多守护进程老架构 |
-| 直接 shell 包装不 exec | 0 | 不回收易产僵尸 | 默认吞信号，极危险 | 仅限一次性临时调试 |
-
-## 六、多环境启动脚本与参数校验
-
-### 6.1 入口脚本的参数透传模板
-
-一个生产可用的入口脚本要做到三点：清晰的错误提示、幂等的初始化动作，以及最后一行严格的 `exec "$@"`。
-下面是我在多个 Java 和 Python 镜像里复用的精简模板，避免了依赖 `bash` 特性以兼容 Alpine 的 BusyBox ash。
+以下实验使用带 Python 解释器的基础镜像。构建命令从标准输入读取 Dockerfile，不依赖业务代码。入口把解释器的参数切片编码为 JSON，便于区分空字符串、空格和缺失的元素。
 
 ```bash
+docker build -t argv-lab:demo - <<'EOF'
+FROM python:3.12-alpine
+ENTRYPOINT ["python", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))"]
+CMD ["--config", "/etc/report.yml"]
+EOF
+
+docker run --rm argv-lab:demo
+docker run --rm argv-lab:demo --verbose
+docker run --rm argv-lab:demo --label 'north zone' '' '*.csv'
+docker run --rm --entrypoint python argv-lab:demo -V
+```
+
+这里的 `python -c` 把代码字符串作为解释器选项的值，`sys.argv[0]` 为 `-c`。因此切片只包含代码字符串之后的业务参数。最后一条命令替换了整个入口，不再执行打印数组的代码。
+
+| 输入条件 | 预期输出或行为 | 可验证的规则 |
+| --- | --- | --- |
+| 镜像名后无参数 | `["--config", "/etc/report.yml"]` | 使用完整默认列表 |
+| 仅提供调试选项 | `["--verbose"]` | 替换而非追加 |
+| 提供标签、空值和模式 | `["--label", "north zone", "", "*.csv"]` | 四个元素独立传递 |
+| 指定新入口和 `-V` | 打印解释器版本 | 原入口的固定选项也被移除 |
+
+第三条命令中的单引号由宿主端处理。去掉模式外侧的引号后，如果当前目录包含匹配的文件，宿主 shell 就可能先把模式替换为文件名。即使镜像内部没有 shell，传入的数组也已经发生变化。
+
+同样，`''` 表示存在一个长度为零的参数，省略它则少一个位置。对于按位置读取输入和输出路径的程序，删除空值可能导致后续路径整体前移。把所有元素用空格连接后打印，无法可靠区分这些输入。
+
+### 构建继承与运行覆盖
+
+同一构建阶段多次声明 `CMD` 时，只有最后一条生效；多条 `ENTRYPOINT` 也不累加。派生镜像设置新的 `ENTRYPOINT` 时，来自基础镜像的默认 `CMD` 会被重置，所需默认值应在派生阶段明确声明。
+
+反过来，只修改 `CMD` 可能保留基础镜像的入口脚本。脚本如果根据首个参数是否以短横线开头决定是否补上程序名，最终进程就不再是简单拼接的结果。定位差异需要先确认基础镜像的入口约定。
+
+Docker 命令行中的 `--entrypoint` 接受一个程序名或路径，并清除镜像默认命令。`--entrypoint 'python -V'` 指向含空格的文件名，不会拆成解释器和版本选项。选项应放在镜像名后面。
+
+## 二、区分字符串解析与进程替换
+
+### 环境变量的展开位置
+
+Dockerfile 的 exec 形式使用 JSON 数组表示参数。数组里的双引号属于 JSON 语法，不会出现在传给程序的字符串中。数组本身不会启动 shell，也不会把其中的变量引用替换为运行时环境值。
+
+例如，`ENTRYPOINT ["java", "-Xmx${MAX_HEAP}", "-jar", "/app.jar"]` 将占位符原样传给 Java 启动器。即使容器环境中存在 `MAX_HEAP=512m`，启动器收到的堆上限选项仍不是合法的容量值。
+
+Linux 镜像的 shell 形式默认由 `/bin/sh -c` 解释，构建阶段的 `SHELL` 指令可以更改解释器。变量展开、重定向和管道由该解释器处理。镜像没有相应解释器时，字符串中的程序也就无法启动。
+
+要观察两种展开位置的差异，可以沿用参数实验镜像。以下两个容器都设置相同的环境变量，第一个直接打印参数，第二个由容器内的 shell 展开变量后再执行解释器。
+
+```bash
+docker run --rm -e LABEL='north zone' argv-lab:demo '$LABEL'
+
+docker run --rm -e LABEL='north zone' --entrypoint /bin/sh argv-lab:demo \
+  -c 'exec python -c "import sys; print(repr(sys.argv[1:]))" "$LABEL" "$@"' \
+  label-entry --format 'plain text'
+```
+
+第一条命令的预期数组为 `["$LABEL"]`。第二条的预期列表为 `['north zone', '--format', 'plain text']`。两种输出的引号不同，是因为前者使用 JSON 编码，后者使用 Python 的列表表示法。
+
+宿主端的单引号保护整段命令文本，容器端的双引号保护变量展开后的内容。若宿主端先展开变量，`-e` 设置的容器环境就无法影响已经生成的参数。两端同名变量取值不同时尤其容易区分。
+
+### 位置参数从何处开始
+
+`sh -c` 在命令文本之后读取一个名称作为 `$0`，余下元素才依次成为 `$1`、`$2` 等位置参数。示例用 `label-entry` 占据名称位置。删除这个名称后，`--format` 就会成为 `$0`，不再包含在 `"$@"` 中。
+
+这也解释了 shell 形式入口的常见现象。追加的默认参数并不会自动拼入命令文本，解释器只执行文本中明确写出的操作。即便文本引用了位置参数，也需要核对名称位置和实际的参数起点。
+
+另一种组合是数组入口配合 shell 形式的 `CMD`。后者包含解释器、执行选项和命令文本。入口如果只是打印参数，就会打印这几个元素；只有入口把收到的列表当作命令执行时，解释器才会运行。
+
+| 脚本表达式 | 参数组织方式 | 对输入的影响 |
+| --- | --- | --- |
+| `"$@"` | 每个位置参数独立展开 | 保留空值与内部空格 |
+| `"$*"` | 按分隔符连接为一个字符串 | 原有元素边界消失 |
+| 未加引号的 `$@` | 可能再次分词并展开文件名 | 结果可能依赖工作目录 |
+| `exec "$@"` | 用参数列表指定的程序替换当前进程 | 首个元素必须能作为命令执行 |
+
+将一整串选项存入 `JAVA_OPTS` 不能通用地表示参数数组。变量值中嵌入的引号不会在普通展开后重新成为语法。通过 `eval` 再次解析还会让配置内容参与命令执行，改变配置与代码之间的边界。
+
+对于数量固定的选项，可以分别读取环境变量，每个值只生成一个参数。对于数量不定的应用选项，直接传递数组比约定分隔符更明确，也不需要额外定义引号与转义规则。
+
+## 三、为入口脚本定义明确的调用约定
+
+### 固定程序与通用执行器
+
+入口脚本有两类不同接口。通用执行器接收完整命令，预检后执行 `exec "$@"`。固定程序入口只接收业务参数，由脚本补齐解释器、运行时选项和程序路径。两类脚本不能直接共用同一组默认参数。
+
+假设 Java 镜像内已有可执行的 `/entrypoint.sh`、可读取的 `/app.jar` 和可用的 `/bin/sh`。镜像声明 `ENTRYPOINT ["/entrypoint.sh"]`，默认参数为 `CMD ["--port", "8080"]`，应用支持端口选项。
+
+下面的固定程序入口把堆上限限定为三个演示值，未设置时选取中间值，显式空值按错误处理。退出码 `2` 是脚本约定，不能用于推断其他镜像的失败原因。
+
+```sh
 #!/bin/sh
 set -eu
-
-# 仅允许 root 阶段做一次性的目录权限与配置准备
-if [ "$(id -u)" = "0" ]; then
-  mkdir -p /app/logs /app/tmp
-  if [ -n "${APP_UID:-}" ] && [ -n "${APP_GID:-}" ]; then
-    chown -R "${APP_UID}:${APP_GID}" /app/logs /app/tmp
-  fi
+heap=${MAX_HEAP-512m}
+case "$heap" in
+  256m|512m|1024m) ;;
+  *) printf '%s\n' 'invalid MAX_HEAP' >&2; exit 2 ;;
+esac
+if [ ! -r /app.jar ]; then
+  printf '%s\n' 'unreadable /app.jar' >&2
+  exit 2
 fi
-
-# 必填配置预检：缺失时直接报错退出，避免半死不活
-: "${APP_PROFILE:?APP_PROFILE is required, e.g. prod}"
-: "${DB_HOST:?DB_HOST is required}"
-
-echo "[entrypoint] profile=${APP_PROFILE} db=${DB_HOST} pid=$$"
-
-# 关键：用 exec 替换 PID 1，完整透传所有参数与信号
-if [ "$(id -u)" = "0" ] && [ -n "${APP_UID:-}" ] && command -v gosu >/dev/null 2>&1; then
-  exec gosu "${APP_UID}:${APP_GID:-$APP_UID}" "$@"
-fi
+set -- java "-Xmx$heap" -jar /app.jar "$@"
 exec "$@"
 ```
 
-### 6.2 配置预检与失败快速退出
+`set --` 用新的列表替换脚本的位置参数。右侧的 `"$@"` 在替换之前展开，因此原有的应用参数仍位于文件名之后。若输入为 `--port 9090`，最终列表依次为 `java`、`-Xmx512m`、`-jar`、`/app.jar`、`--port` 和 `9090`。
 
-预检逻辑不要写成“打日志然后继续运行”，配置缺失或格式错误必须立即非零退出。
-否则容器会进入假存活状态，探针可能误判成功，或者业务在运行半小时后才因为连错数据库炸掉。
-同时入口脚本错误代码最好清晰区分：参数校验失败返回 2，依赖未就绪超时返回 1，正常业务退出保持应用自身返回码。
+这里的顺序决定解析者。堆选项位于 `-jar` 之前，由虚拟机启动器读取；文件名之后的选项传给应用。把 `-Xmx1024m` 放进容器的业务参数列表并不会改变虚拟机堆上限。
 
-在 Kubernetes 侧，配合 `preStop` 钩子先摘除流量，再让容器收到 `SIGTERM`，是消除滚动发布 502 的关键一步。
+堆上限也不等于容器的内存需求。线程栈、直接缓冲区、元空间和本地库都可能占用堆外内存。脚本中的允许值仅用于说明输入约束，无法替代目标负载下的内存预算。
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: payment-gateway
-spec:
-  replicas: 12
-  strategy:
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 2
-  template:
-    spec:
-      terminationGracePeriodSeconds: 45
-      containers:
-        - name: gateway
-          image: registry.internal/gateway:v2.4.1
-          args: ["java", "-Xms2g", "-Xmx2g", "-jar", "/app/gateway.jar"]
-          lifecycle:
-            preStop:
-              exec:
-                command: ["/bin/sh", "-c", "sleep 5"]
-          readinessProbe:
-            httpGet: {path: /actuator/health/readiness, port: 8080}
-            periodSeconds: 5
-          securityContext:
-            allowPrivilegeEscalation: false
-            runAsNonRoot: true
-            runAsUser: 10001
+### 预检失败与执行权限
+
+`${MAX_HEAP-512m}` 只对未设置的变量使用默认值；加入冒号的 `${MAX_HEAP:-512m}` 还会把空字符串视为缺失。若空值代表配置系统渲染失败，前一种写法能让错误进入显式校验分支。
+
+`test -r` 检查当前身份下的可读性，不能证明文件是有效归档，也不能保证后续打开时文件仍然存在。归档格式错误应由启动器报告，预检日志只陈述实际检查到的条件。
+
+脚本作为直接入口时需要执行权限、有效的解释器声明和正确的换行符。文件明明存在却报告找不到文件时，除入口路径外，还应核对首行的解释器路径是否带有回车字符，以及最终镜像是否包含该解释器。
+
+若运行身份固定，可以用镜像的 `USER` 指令或容器安全上下文指定非特权身份。挂载目录可能遮蔽构建时准备的目录，权限检查应针对挂载后的实际路径，而不是只检查镜像层中的所有者。
+
+需要临时特权的初始化步骤应有明确的失败分支。降权工具不可用时继续以原身份执行，会把部署错误转为权限扩大。对只读配置和可写数据分开挂载，也能避免入口递归修改整棵目录的所有权。
+
+### 进程替换的时间边界
+
+脚本中的 `exec` 是 shell 内建命令。成功后，当前进程用新程序替换原有程序映像，进程号保持不变。脚本末尾不再有等待子进程的解释器，也不会在应用退出后继续执行后面的脚本语句。
+
+因此，依赖脚本在应用退出后删除临时文件的设计与直接替换不兼容。清理可以交由应用完成，或由明确保留的监督进程负责。后者需要处理停止通知、等待子进程和报告退出状态。
+
+替换发生前仍有一段初始化时间。假设脚本在等待外部数据库可用，容器此时收到停止请求，尚未启动的应用不可能执行关闭钩子。重试循环需要限定总时长，并且能在停止请求到达时结束。
+
+## 四、沿进程树定位停止信号的接收者
+
+### 主进程与命名空间
+
+在独立 PID 命名空间中，第一个进程承担该空间的初始化职责，内部编号为 `1`。同一进程在宿主机上通常有另一个编号。共享宿主或 Pod 的进程命名空间时，容器入口也不一定占据内部编号 `1`。
+
+`docker stop` 通常先向容器主进程发送配置的停止信号，等待指定时间后再对仍未停止的容器采取强制终止措施。没有其他配置时，首个信号通常是 `SIGTERM`。这一操作不等于向进程树的每个成员广播。
+
+Linux 对命名空间的初始化进程提供特殊保护。对普通进程具有默认终止动作的信号，不能假设对该初始化进程有同样效果。显式安装处理函数的程序可以响应相应信号；来自祖先命名空间的 `SIGKILL` 则可强制终止它。
+
+```mermaid
+flowchart TD
+    A[运行时发送停止信号] --> B{容器主进程类型}
+    B -->|应用| C[应用按已注册的处理逻辑响应]
+    B -->|入口脚本仍在等待| D{脚本是否转发}
+    D -->|是| C
+    D -->|否| E[子进程未通过该路径收到信号]
+    B -->|轻量初始化进程| F[按配置转发给子进程或进程组]
+    F --> C
+    C --> G{期限内完成清理并退出}
+    G -->|是| H[记录退出状态]
+    G -->|否| I[运行时强制终止仍在运行的进程]
 ```
 
-## 七、六个高频坑与真实排障记录
+如果脚本启动后台进程后直接结束，主进程退出可能导致整个容器停止。子进程并不会因为带有后台标记就获得独立的容器生命周期。相反，脚本若一直等待而不转发，子进程可能持续运行到宽限期结束。
 
-### 7.1 时区与权限降级的暗坑
+某些 shell 会把最后一条简单命令优化为进程替换。仅凭 Dockerfile 中出现 shell 形式，不能断定运行时一定存在两层进程。显式 `exec` 的作用是清楚规定替换行为，而不是依赖某种解释器的优化条件。
 
-除了信号问题，`sh -c` 透传还有一个非常隐蔽的坑：当你写 `ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]` 并给 K8s 配 `args` 时，参数并不会传到 `app.jar` 后面。
-原因是 `sh -c` 会把第一个额外参数当成 `$0`，后面才是 `$@`，必须把命令改成 `exec java $JAVA_OPTS -jar app.jar "$@"` 才能正确拿到参数。
-此外，如果在入口脚本顶层设置了 `TZ=Asia/Shanghai` 却没加 `export`，子进程用 `exec` 后根本看不到时区变量，日志时间差 8 小时排查起来非常折磨人。
+### 回收与转发是两项职责
 
-权限降级也是重灾区：直接在脚本末尾用 `su -s /bin/sh appuser -c "$*"` 会丢掉信号编码与参数引号，务必统一换成 `exec gosu`。
-Alpine 镜像里的 `/bin/sh` 不支持 `set -o pipefail` 和数组，入口脚本要么明确声明 `#!/bin/bash` 并安装 bash，要么严格按 POSIX sh 写。
+子进程终止后，内核通常保留退出状态，等待父进程调用 `wait` 或同类接口读取。尚未被回收的已退出进程称为僵尸进程。它不再执行业务逻辑，再次向它发送终止信号不会清除那条记录。
 
-### 7.2 观测指标与退出码规范
+孤儿进程则是原父进程已经退出的进程。它可能仍在运行，并可能被最近的子收割器或命名空间的初始化进程收养。收养决定后续由哪个进程负责等待，并不意味着接管者能回收所有仍有父进程的子进程。
 
-容器退出码能直接告诉我们它是被优雅关闭、被强杀还是自己崩溃。
-退出码 `137` 代表 `128 + 9`，意味着收到了 `SIGKILL`；如果 `kubectl describe` 同时显示 `OOMKilled`，说明是内存超限而非停 Pod 超时。
-退出码 `143` 代表 `128 + 15`，即收到 `SIGTERM` 后退出；退出码 `1` 通常是应用异常或入口预检失败。
+Docker 的 `--init` 可以在应用之前加入轻量初始化进程。此时验收条件应是初始化进程按约定转发信号，并回收由它负责的子进程，而不是强制要求应用的进程号为 `1`。
 
-```json
-{
-  "container": "gateway",
-  "lastState": {
-    "terminated": {
-      "exitCode": 137,
-      "signal": 9,
-      "reason": "OOMKilled",
-      "startedAt": "2026-12-28T14:02:10Z",
-      "finishedAt": "2026-12-28T14:18:42Z"
-    }
-  },
-  "diagnosis": {
-    "isGracefulShutdown": false,
-    "previousExitCodeMeaning": "128 + SIGKILL，非优雅退出",
-    "checkItems": [
-      "确认是否 memory.limit 过低触发 OOMKilled",
-      "若非 OOM，检查 terminationGracePeriodSeconds 是否小于停机耗时"
-    ]
-  }
-}
-```
+例如，若应用启动一个长期存在的工作进程，工作进程又创建短任务且从不等待它们，外层初始化进程不能代替仍存活的工作进程读取这些退出状态。此时需要修正工作进程的等待逻辑。
 
-下面这段排查脚本能自动验证任意镜像是否符合“信号接管”要求：启动容器后发送 `SIGTERM`，测量退出耗时并区分退出码。
+### 停止信号取决于程序
+
+镜像可通过 `STOPSIGNAL` 声明停止信号，Docker 创建容器时还可通过 `--stop-signal` 覆盖。`docker kill --signal=TERM` 则明确发送指定信号，不会自动在某个等待期限后补发强制信号。
+
+以 Nginx 主进程为例，`QUIT` 请求平滑关闭，`TERM` 和 `INT` 请求快速关闭。前台运行可通过 `nginx -g 'daemon off;'` 实现；若配置文件已经声明相同指令，重复设置可能导致配置检查失败。
+
+`worker_shutdown_timeout` 位于主配置上下文，用于限制工作进程平滑关闭的时间。`keepalive_timeout` 约束空闲连接的保持时间，不是所有活动请求的完成期限。两者无法互相替代。
+
+## 五、用可重复实验分离接收与清理
+
+### 构造有明确标记的进程
+
+下面的实验仅模拟收到停止通知后需要一段时间完成的清理操作，不启动网络服务。程序在安装信号处理函数后打印 `ready`，主循环确认通知后打印 `term`，等待结束后打印 `clean`。
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-IMAGE="${1:?usage: check-sigterm.sh <image>}"
-NAME="sigterm-check-$$"
+docker build -t stop-lab:demo - <<'EOF'
+FROM python:3.12-alpine
+COPY <<'PY' /stop.py
+import os
+import signal
+import time
 
-cid=$(docker run -d --name "$NAME" "$IMAGE")
-sleep 3
+stopping = False
 
-start=$(date +%s)
-docker kill -s SIGTERM "$cid" >/dev/null
-for _ in $(seq 1 40); do
-  state=$(docker inspect -f '{{.State.Running}}' "$cid")
-  [ "$state" = "false" ] && break
-  sleep 0.5
-done
-elapsed=$(( $(date +%s) - start ))
-code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
-docker rm -f "$cid" >/dev/null
+def request_stop(signum, frame):
+    global stopping
+    stopping = True
 
-echo "elapsed=${elapsed}s exit_code=${code}"
-if [ "$elapsed" -ge 20 ]; then
-  echo "FAIL: 容器耗时过长，疑似 SIGTERM 被吞后等待强杀"
-  exit 1
-fi
-echo "PASS: 容器及时响应 SIGTERM"
+delay = float(os.environ.get('DRAIN_SECONDS', '2'))
+signal.signal(signal.SIGTERM, request_stop)
+print('ready', flush=True)
+while not stopping:
+    time.sleep(0.05)
+print('term', flush=True)
+time.sleep(delay)
+print('clean', flush=True)
+PY
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["python", "/stop.py"]
+EOF
 ```
 
-上线过程中最常踩的六个坑我汇总如下，建议直接贴到团队代码评审清单里。
+构建示例需要支持 Dockerfile 内联文件的 BuildKit。外层带单引号的结束标识阻止宿主 shell 展开正文，内层标识限定 Python 文件内容。`DRAIN_SECONDS` 的实验输入限定为非负有限数值。
 
-| 高频坑 | 典型症状 | 根因分析 | 修复方案 |
-| --- | --- | --- | --- |
-| Shell 形式启动服务 | 发布慢、日志延迟退出 | PID 1 是 `/bin/sh` 截留信号 | 改用 exec 数组或入口脚本 `exec "$@"` |
-| Exec 形式引用 `$VAR` | 启动报参数非法或找不到变量 | exec 不经过 shell 展开 | 用入口脚本拼装参数后再 exec |
-| `sh -c` 漏写 `"$@"` | K8s args 传参不生效 | 多余参数被当作 `$0` 吞掉 | 末尾显式追加 `"$@"` |
-| K8s 误用 `command` 覆盖 | 入口脚本初始化全部跳过 | `command` 直接覆盖 ENTRYPOINT | 只传 `args`，少动 `command` |
-| 未等待探针摘流即停服 | 停机瞬间出现 502 | 端点摘除与 SIGTERM 并发 | 加 `preStop` 缓冲并配就绪探针 |
-| 退出码与 OOM 混淆 | 误把 OOM 当成信号问题 | 137 既可能是 SIGKILL 也可能是 OOM | 结合 Reason 字段与容器内存监控判断 |
+处理函数只改变状态，不在函数内部等待连接或写日志。重复收到相同信号仍只进入一次清理流程。轮询间隔是示例设定，不是响应时间上界，系统调度和解释器执行状态都会影响实际延迟。
 
-## 八、上线前检查清单与落地模板
+### 对照足够和不足的期限
 
-### 8.1 灰度验证与压测停机演练
+下列 Bash 函数创建独立的测试容器，以就绪标记作为发出停止请求的前提。日志需要可由 `docker logs` 读取。容器标识保存在子 shell 中，退出时只清理本次创建的容器。
 
-每次改动 Dockerfile 的基础镜像或 ENTRYPOINT，都不要直接上生产，先在预发环境做一次“带流量滚动演练”。
-演练时保持至少 50 QPS 持续压测，触发滚动更新，观察网关侧是否出现非 200 响应以及 Pod 退出耗时。
-我们要求单 Pod 从发出 `SIGTERM` 到彻底退出必须在 15 秒以内，同时必须小于 `terminationGracePeriodSeconds - preStop` 的剩余时间。
+```bash
+check_stop() (
+  set -eu
+  cid=$(docker run -d -e DRAIN_SECONDS="$1" stop-lab:demo)
+  trap 'docker rm -f "$cid" >/dev/null' EXIT
+  for n in {1..50}; do
+    if docker logs "$cid" 2>&1 | grep -qx ready; then break; fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = true ] || break
+    sleep 0.1
+  done
+  if ! docker logs "$cid" 2>&1 | grep -qx ready; then
+    docker logs "$cid" >&2
+    exit 1
+  fi
+  docker stop -t "$2" "$cid" >/dev/null
+  docker logs "$cid"
+  docker inspect -f '{{json .State}}' "$cid"
+)
+check_stop 2 10
+check_stop 8 1
+```
 
-### 8.2 观测指标与超时参数基线
+第一组假设清理等待为两秒，停止超时为十秒。在运行时正常、进程及时获得调度的条件下，预期依次出现三个标记，程序执行至文件末尾并返回零。剩余八秒是理论余量，不是测得的服务性能。
 
-把容器终止原因纳入监控后，我们建立了明确的时间预算公式：`preStop 缓冲(5s) + 业务排空耗时(15s) <= terminationGracePeriodSeconds(30s)`。
-一旦观测到退出码 137 比例上升且并非 OOM，就能第一时间联想到入口脚本或信号处理退化，而不是盲目扩容。
+第二组把等待改为八秒，停止超时缩至一秒。若超时机制按期执行，预期出现 `term` 而没有 `clean`。此时已存在接收信号的证据，增加转发层并不能缩短清理时间。
 
-建议同时监控 `kube_pod_container_status_terminated_reason` 中 `Error` 与 `OOMKilled` 告警，发现异常立即拦截发布。
-对于长连接场景，例如 WebSocket 或 HTTP2 网关，还要额外在入口脚本里配置排空等待窗口，并配合客户端重连退避策略，避免所有副本在同一秒内同时下发关闭帧引发连接风暴。
+函数输出日志和状态供比对，不把 `docker stop` 成功返回当作应用测试通过。就绪等待最多轮询五十次，每次还包含命令执行时间，不能把它解释为精确的五秒墙钟超时。
 
-| 检查项 | 验收标准 | 验证命令或来源 | 责任项 |
-| --- | --- | --- | --- |
-| 进程树检查 | 业务进程为 PID 1 | `ps -ef` 或 `docker top` | 镜像构建 |
-| 信号响应测试 | SIGTERM 后 15s 内退出 | `check-sigterm.sh` 脚本 | CI 流水线 |
-| K8s 参数字段 | 仅用 `args` 不覆盖 `command` | 检查 Deployment YAML | 发布配置 |
-| 优雅停机预算 | preStop + 排空 < 宽限期 | Deployment 参数核算 | 平台规范 |
-| 退出码与日志 | 记录收到信号与退出码 | 应用日志与 `kubectl describe` | 研发自测 |
-| 权限与时区 | 非 root 运行且时区一致 | `id` 与 `date` 进容器核对 | 安全基线 |
+### 对照主进程与应用进程
 
-回顾整次排查，真正让我警醒的不是某一个 shell 写法，而是容器启动链路中每一层都可能悄悄截断参数或吞掉信号。
-在容器化改造初期，我们习惯把宿主机上的启动脚本直接搬进 Dockerfile，却忽略了宿主机有 systemd 兜底回收子进程，而容器里必须由入口脚本自己扛起进程管理职责。
-只要坚持入口脚本预检加 `exec "$@"`、K8s 侧配好 `preStop` 与 `terminationGracePeriodSeconds`，并在 CI 里跑通信号测试脚本，这类滚动更新事故完全可以杜绝。
+为单独改变信号路径，可以复用同一实验镜像，覆盖入口并保留一个明确忽略终止信号的父进程。子进程启动后由 Python 代码重新注册处理函数。以下命令分两段执行，第二段以观察到 `ready` 为前提。
+
+```bash
+cid=$(docker run -d --entrypoint /bin/sh stop-lab:demo \
+  -c 'trap "" TERM; python /stop.py & child=$!; wait "$child"')
+docker top "$cid"
+docker logs "$cid"
+
+# 仅在日志已经出现 ready 后执行
+docker stop -t 3 "$cid"
+docker logs "$cid"
+docker inspect -f '{{json .State}}' "$cid"
+docker rm "$cid"
+```
+
+这里故意设置 `trap`，用后台启动与显式等待维持父子关系。预期父进程收到停止信号后不转发，应用没有打印 `term`。这只描述指定脚本的行为，不能推广为所有 shell 的默认策略。
+
+对照组可把命令文本改为 `exec python /stop.py`，其余条件不变。若需要更大的调度余量，两组可同时增加相同的停止期限。对照时只改变入口逻辑，避免把运行时超时配置的差异误判为转发差异。
+
+## 六、在编排配置中核对参数来源
+
+### 容器字段如何覆盖默认值
+
+Kubernetes 的容器字段 `command` 和 `args` 都是字符串数组。前者指定启动命令，后者指定参数。以下记镜像入口为 E、默认命令为 C，显式配置的非空数组分别为 K 和 A，加号表示按元素连接。
+
+| Pod 中的字段 | 初始执行列表 | 对入口脚本的影响 |
+| --- | --- | --- |
+| 两者均省略 | E + C | 保留入口及默认值 |
+| 只设置 `args` | E + A | 保留入口，替换全部默认值 |
+| 只设置 `command` | K | 不自动补上镜像默认参数 |
+| 两者均设置 | K + A | 入口和参数均由 Pod 指定 |
+
+该表描述常见 Linux 容器运行时对非空覆盖值的处理。空数组在传递过程中可能与未指定字段等效。需要清除默认选项时，可以显式给出完整命令，并核对是否还需要运行原有入口的初始化步骤。
+
+对于前面的固定 Java 入口，`args: ["--port", "9090"]` 是完整业务参数。对于仅执行 `exec "$@"` 的通用脚本，相同列表却缺少程序名。判断字段是否正确，取决于入口脚本如何解释第一个元素。
+
+### 编排层的变量替换
+
+Kubernetes 支持在命令和参数中使用 `$(NAME)` 引用容器环境变量。此过程不同于 shell 展开，也不执行命令替换。一个元素中的变量即使包含空格，展开结果仍然属于该元素。
+
+以下 Pod 沿用参数实验镜像。假设镜像已加载到目标节点可用的容器运行时中，`Never` 可避免尝试拉取不存在的远程测试标签。宿主 Docker 中存在同名镜像，不代表集群节点已经可以使用。
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: argv-lab
+spec:
+  restartPolicy: Never
+  containers:
+    - name: printer
+      image: argv-lab:demo
+      imagePullPolicy: Never
+      env:
+        - name: LABEL
+          value: north zone
+      args: ["--label", "$(LABEL)", "$LABEL", "$$(LABEL)"]
+```
+
+在没有额外注入或模板替换的前提下，预期输出为 `["--label", "north zone", "$LABEL", "$(LABEL)"]`。第二个元素由编排层替换，第三个不是该层识别的语法，第四个通过双美元符号保留字面形式。
+
+若同样的字符串被放入 `sh -c` 的命令文本，后续还会经过一次解释器解析。特别是未解析的 `$(NAME)` 可能在 shell 中具有命令替换含义。将动态值作为独立参数传递可以避免这种语义变化。
+
+## 七、把连接排空纳入终止时间预算
+
+### 端点变化与本地停止
+
+正常删除 Pod 时，控制面更新端点状态，节点侧按终止流程停止容器。这两条路径可以并行推进。容器开始关闭监听端口时，外部负载均衡器不一定已经停止选择该实例。
+
+对于常规服务，终止中的 EndpointSlice 端点通常标记为 `terminating`，并将 `ready` 置为假。支持排空的消费者还可参考 `serving` 条件。具体是否继续转发，要结合服务配置和数据面实现判断。
+
+就绪探针反映实例能否接收正常流量，不会主动关闭已建立的连接。已有连接可以承载后续请求，因此观察到端点不再就绪，并不足以证明实例不再接收任何新工作。
+
+### 钩子与清理共享期限
+
+在有宽限期且容器仍在运行的正常终止流程中，节点先执行已配置的 `preStop`，再请求运行时停止容器。宽限期在钩子开始前就已经计时。钩子执行的时间会减少应用收到信号后能够使用的时间。
+
+以下为假设网关的 Pod `spec` 片段，不是完整部署文件。假设镜像内存在 `/bin/sleep`，主进程响应 `SIGTERM`，就绪端点能反映当前接收新请求的能力。镜像名仅表示接口约定。
+
+```yaml
+terminationGracePeriodSeconds: 30
+containers:
+  - name: gateway
+    image: example.invalid/gateway:demo
+    readinessProbe:
+      httpGet:
+        path: /ready
+        port: 8080
+      periodSeconds: 2
+    lifecycle:
+      preStop:
+        exec:
+          command: ["/bin/sleep", "4"]
+```
+
+假设钩子占四秒，收到信号后等待在途请求最多十五秒，再串行执行三秒的资源关闭，并为调度与通信预留五秒。按顺序相加得 `4 + 15 + 3 + 5 = 27` 秒，相对三十秒宽限期还剩三秒。
+
+若仅把钩子延长至九秒，预算就变成三十二秒，超出两秒。固定等待只给路由更新留出时间，既不会主动改变应用状态，也不会确认路由已经收敛。加长等待甚至可能让原本能完成的请求被中断。
+
+如果钩子调用的是同步排空接口，接口已经等待了部分请求结束，收到信号后应按剩余工作量计算，而不是重复计入同一批请求的完整持续时间。预算应沿实际串行依赖计算，并行分支则以较慢分支为准。
+
+### 长连接的结束条件
+
+HTTP 服务可以先停止接收新任务，再等待已接受的任务完成，最后关闭连接池。若先关闭数据库连接池，正在运行的处理函数即使仍有时间也可能无法提交事务。资源的关闭顺序应与使用依赖相反。
+
+对于 HTTP/2，单个连接可以承载多个并发流。服务可使用 `GOAWAY` 通知对端迁移后续请求，并给已经接受的流保留结束窗口。连接数降为一并不意味着只剩一个请求，排空指标还应包含活动流数量。
+
+WebSocket 连接可能没有自然结束时间。服务需要规定关闭握手的等待上限，客户端则要区分正常关闭与异常断开。只有在业务协议支持恢复时，重连后才能根据已确认的消息位置继续消费。
+
+## 八、用退出状态与业务证据交叉验证
+
+### 分层定位参数变化
+
+镜像配置回答默认入口和参数是什么，容器配置回答创建时选择了什么，运行中的进程信息回答脚本最终启动了什么。入口执行 `exec` 后，容器创建记录不会随进程映像一起改写。
+
+以下命令针对仍在运行的停止实验容器，假定变量 `cid` 指向该容器。最后一条只适用于带 Python 且允许读取相应进程信息的环境。输出参数可能包含敏感值，诊断样本应使用非敏感测试输入。
+
+```bash
+docker image inspect stop-lab:demo \
+  -f '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+docker inspect "$cid" -f '{{json .Path}} {{json .Args}}'
+docker top "$cid"
+docker exec "$cid" python -c '
+from pathlib import Path
+raw = Path("/proc/1/cmdline").read_bytes()
+print(raw.removesuffix(b"\0").split(b"\0"))
+'
+```
+
+Linux 的进程命令行通常使用空字节分隔参数。只移除最后一个终止符，再按空字节切分，可以保留末尾的空参数。若使用会移除全部尾部空字节的操作，就可能把真实存在的空值一并删除。
+
+进程可以修改对外展示的命令行，`docker top` 的进程号也可能来自宿主视角。要核对精确的初始参数，应用入口处记录的脱敏数组比单行进程列表更合适；要核对父子关系，则需要同时观察父进程号。
+
+### 退出码的解释范围
+
+常见 Linux 工具用 `128 + 信号编号` 表达由信号结束的进程状态。按此约定，`137` 对应信号九，`143` 对应信号十五。但程序可以显式返回相同数值，包装程序也可能重新映射子进程状态。
+
+| 观察结果 | 可以支持的判断 | 还需核对的证据 |
+| --- | --- | --- |
+| 已出现 `term`，缺少 `clean` | 主循环已进入停止分支 | 日志是否完整、清理是否阻塞 |
+| 退出码为 `137` | 与强制终止的常见编码一致 | 内存事件、停止时间线和外部操作 |
+| 退出码为 `143` | 与终止信号的常见编码一致 | 实际退出主体和关闭钩子记录 |
+| 返回零但请求未完成 | 进程报告成功，业务仍有缺口 | 请求确认、事务提交和重试记录 |
+
+Docker 可检查容器状态中的 `OOMKilled`，Kubernetes 则可结合终止原因、节点事件和内存指标判断。发生内存回收相关的强制终止时，还要区分容器内存限制与节点整体内存压力，不能直接归因于停机超时。
+
+在同一个 Pod 内发生容器重启后，上一轮状态通常位于 `lastState.terminated`，当前已经停止的容器则查看 `state.terminated`。若滚动更新创建了新 Pod，新对象不会继承旧对象的上一轮终止状态。
+
+### 用请求编号核对排空结果
+
+可复现的业务验证可以设置三个带独立编号的请求。假设请求甲在停止前完成，请求乙在停止前已被接受但等待一个可控条件，请求丙在应用明确停止接单后才发起。每个请求都记录接收、提交和响应三个事件。
+
+触发终止前先确认乙已经进入处理函数，等应用发出排空标记后再解除等待。若乙在期限内完成提交并返回预期响应，说明已有工作获得了完成机会。若乙只留下接收记录，下一步应检查取消路径和资源关闭顺序。
+
+丙的预期结果取决于测试入口。直连旧实例时，拒绝新任务可能正是预期行为；经服务地址访问时，则需要记录实际处理请求的实例标识。仅看成功响应无法判断旧实例是否继续接单。
+
+最后还需区分提交成功与响应送达。若乙已提交但响应在连接关闭时丢失，客户端重试可能产生重复写入。通过请求编号核对持久化结果和幂等记录，才能判断一次停机是否保留了业务语义。

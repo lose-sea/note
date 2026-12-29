@@ -1,416 +1,399 @@
 # Docker cgroup v2 磁盘 IO 限流实战：防日志与备份拖垮宿主机
 
-> 凌晨两点，核心订单接口的延迟突然从 12 毫秒飙升到 3.8 秒，报警群炸成一片。
-> 我们排查了 CPU 使用率只有 35%，内存还剩一半，唯独宿主机 NVMe 盘的 `iowait` 飙到了 89%。
-> 凶手并不是业务库，而是同台宿主机上一个定时跑全量日志压缩与数据库备份的普通容器——我们给它限了 CPU 和内存，却忘了管住磁盘 IO。
+同一块盘上，归档程序向文件写入日志，数据库等待事务日志同步完成。前者关注每秒能写多少字节，后者关注一次提交要等多久。即使两类进程分属不同容器，提交给存储设备的请求仍可能排在同一条队列里。
 
-## 一、日志与备份如何一夜拖垮宿主机
+Docker 的设备限速参数只约束特定控制组在指定块设备上的读写。如果日志经标准输出交给 Docker 日志驱动，写文件的进程可能已经换了。**先确认写入者和设备，再确定限额**，才能解释应用速率与磁盘统计之间的差异。
 
-在容器混部场景里，“邻居吵闹（Noisy Neighbor）”几乎是每个运维和后端团队都会撞上的经典故障。
+## 一、共享磁盘上的请求如何排队
 
-多数工程师上线容器时，会非常熟练地配置 `--cpus` 和 `--memory`，但对块设备 IO 却往往完全放开，默认让所有容器自由争抢同一块物理盘。
+### 顺序吞吐与提交延迟
 
-### 1.1 混部节点的邻居吵闹故障
+顺序归档可以连续提交多个大块请求，让设备并行处理。数据库提交则可能要等一批日志写完并完成缓存刷新，才能向客户端返回成功。即使事务日志只占很小一部分带宽，等待时间也可能包含此前提交的写入所消耗的时间。
 
-我曾遇到过一次典型的连环雪崩。一台 16 核 64 GB 的宿主机上同时跑着 8 个核心业务容器和 1 个夜间归档容器。
+假设一个简化的串行设备按先到先服务处理请求，持续写速率为 200 MiB/s。某次同步写前面已有 8 MiB 数据排队，仅处理这些数据就需要 `8 ÷ 200 = 0.04` 秒，即 40 毫秒。
 
-凌晨两点，归档任务开始把当天 60 GB 的访问日志逐行读取、压缩并落盘到备份目录。瞬间打出了接近 1.1 GB/s 的顺序吞吐和剧烈的脏页回写。
+这个计算只描述串行队列。实际设备可能合并相邻请求、并行访问多个通道，或优先处理某类请求。设备内部的缓存刷新和闪存垃圾回收也会改变耗时，不能从排队字节数直接推导事务延迟的第 99 百分位数（P99）。
 
-虽然宿主机挂的是企业级 NVMe 盘，但当队列深度（Queue Depth）被大块顺序写塞满时，核心容器的日志追加、本地 SQLite/RocksDB 元数据落盘乃至 SSH 登录命令都会被迫排队，延迟直接放大几十倍。
+CPU 配额限制可用的处理器时间，内存上限约束包含文件缓存等在内的内存用量。两者都可能间接降低归档速度，却没有定义每秒允许提交的块设备字节数。压缩算法变化后，同一份 CPU 配额也可能对应完全不同的写入量。
 
-### 1.2 仅限CPU和内存为何不管用
+### 文件写入与日志转发
 
-磁盘 IO 压力来自**内核异步回写和共享块设备队列**。哪怕单线程只占 20% CPU，疯狂写 Page Cache 也会逼着 `flush` 线程持续刷盘。
+容器进程直接打开挂载目录中的文件时，文件系统负责把数据映射到后端设备。写入容器可写层时，还可能经过联合文件系统。以 OverlayFS 为例，首次修改只存在于下层的文件可能触发向上层复制，产生额外读写。
 
-CPU 管时间片，内存管驻留集上限，两者都不会削减每秒写盘字节数（BPS）或 IOPS。
-
-### 1.3 块设备IO隔离的核心收益
-
-引入 cgroup v2 的 IO 控制器后，核心业务拿高权重保障低延迟，备份与归档任务上硬上限（BPS/IOPS），故障半径被锁死在自身 cgroup 内。
-
-## 二、二代cgroup与IO底层机制
-
-要让限流配置真正生效而不踩“配了没用”的暗坑，必须先理清 Linux cgroup v1 到 v2 在 IO 控制上的核心变化。
-
-### 2.1 v1与v2层级结构的根本差异
-
-在老旧的 cgroup v1 时代，IO 控制器叫 `blkio`，而且和内存控制器（`memory`）是完全割裂的两棵树。
-
-这导致了一个著名的历史缺陷：v1 的 `blkio` 只能精准限制 **Direct IO（绕过页缓存的直接读写）**，对业务最常用的 Buffered IO（先写 Page Cache、再由内核异步刷盘）几乎无能为力。
-
-而在 cgroup v2 中，所有控制器统一挂载在单一层级树（Unified Hierarchy）下。内核把 `io` 和 `memory` 关联起来，追踪每一页脏数据究竟是哪个 cgroup 写入的（Writeback Accounting），从而让异步回写限流成为可能。
-
-下表对比了两代机制在日常运维中最关键的差异：
-
-| 对比维度 | cgroup v1 (`blkio`) | cgroup v2 (`io`) |
-| :--- | :--- | :--- |
-| 层级结构 | 多棵独立控制器树 | 单一统一层级树 |
-| Buffered IO 限流 | 基本失效，仅限 Direct IO | 原生支持（依赖文件系统配合） |
-| 硬限速接口文件 | `blkio.throttle.write_bps_device` | `io.max`（单文件统一描述） |
-| 权重范围定义 | `100` ～ `1000`（旧接口） | `1` ～ `10000`（`io.weight`） |
-| IO 压力可观测 | 缺少原生统一指标 | 内置 PSI (`/proc/pressure/io`) |
-| Docker 支持度 | 历史兼容模式 | 现代发行版默认推荐模式 |
-
-### 2.2 限速与权重控制接口
-
-在 cgroup v2 里，日常用得最多的控制文件只有两个，都在容器对应的 cgroup 目录（通常位于 `/sys/fs/cgroup/system.slice/docker-<容器ID>.scope/`）下：
-
-1. **`io.max`（绝对硬上限）**：按块设备主次号（`MAJ:MIN`）分别限制读/写字节速率（`rbps` / `wbps`）和读/写 IOPS（`riops` / `wiops`）。只要达到阈值，内核就会直接挂起该 cgroup 的 IO 提交。
-2. **`io.weight`（相对权重）**：取值 `1` 到 `10000`（默认 `100`）。它只在多个 cgroup **发生磁盘竞争**时生效；如果盘很闲，低权重任务依然可以跑满整块盘，利用率不会浪费。
-
-这里隐藏着一个极容易忽略的细节：Docker CLI 的 `--blkio-weight` 参数范围依然沿用 `10..1000`，底层落到 cgroup v2 时，Docker 会将其线性映射为 `1..10000`（例如默认值 `500` 大约对应 `io.weight` 的 `4950` 左右）。
-
-### 2.3 缓存写回与异步刷盘的盲区
-
-下图完整展示了容器内一次写入操作如何经过 OverlayFS、页缓存、cgroup v2 控制器，最终抵达物理块设备：
+标准输出采用另一条路径。下图以本机 Docker Engine 的 `json-file` 驱动为例，省略管道转接和设备映射细节，区分应用文件与日志文件的写入位置。
 
 ```mermaid
-flowchart TB
-    A["容器进程 write() / fsync()"] --> B["OverlayFS / Volume 挂载点"]
-    B --> C{"是否 O_DIRECT?"}
-    C -->|"是 (Direct IO)"| E["cgroup v2 io.max / io.weight"]
-    C -->|"否 (Buffered IO)"| D["Page Cache 脏页标记归属 cgroup"]
-    D -->|"后台 flush / fsync 触发"| E
-    E --> F["块设备 IO 调度器 (BFQ / Kyber / none)"]
-    F --> G["物理磁盘 (NVMe / SSD / HDD)"]
-    H["容器 stdout / stderr 日志"] -.->|"由 dockerd 写入宿主机"| D
+flowchart TD
+    A["容器进程"] --> B["挂载目录中的文件"]
+    A --> C["标准输出或标准错误"]
+    B --> D["缓冲写入：页缓存"]
+    B --> E["直接写入：文件数据"]
+    D --> F["文件系统回写与归属判定"]
+    F --> G["按所属控制组与设备检查限额"]
+    E --> G
+    C --> H["Docker 日志驱动 json-file"]
+    H --> I["守护进程写入日志文件"]
+    I --> J["日志写入路径对应的控制组"]
+    G --> K["数据盘"]
+    J --> L["日志盘"]
 ```
 
-请特别留意图中最底部那条虚线！**容器的标准输出日志并不是由容器进程自己直接写到磁盘的**，而是经过管道交给宿主机的 `dockerd` 守护进程落盘到 `/var/lib/docker/containers/...json.log`。
+图中的数据盘和日志盘可能是同一设备。此时容器写文件的带宽下降，宿主机总写入仍可能很高。检查日志驱动、日志文件位置和守护进程所属控制组，比继续降低应用容器的写带宽更能区分两类流量。
 
-这意味着：即使你把容器的 `io.max` 锁死在 10 MB/s，只要容器代码疯狂 `print` 日志，真正打爆磁盘 IO 的其实是位于 `system.slice/docker.service` 下的 `dockerd` 进程。这是无数人排查时百思不得其解的头号盲区。
+### 速率与容量分别计算
 
-## 三、宿主机环境核查与设备主次号定位
+写带宽上限只能延缓空间消耗。假设输出文件不轮转、不压缩且没有删除操作，以 10 MiB/s 连续追加一小时，新增内容约为 `10 × 3600 ÷ 1024 = 35.16 GiB`。剩余空间只有 20 GiB 时，理论上约 34 分钟就会用完。
 
-动手配置限流之前，务必先花两分钟核查宿主机的内核、文件系统、cgroup 版本以及块设备主次号（`MAJ:MIN`）。直接照抄网上的 `/dev/sda` 在 NVMe 机器上不仅不报错，有时还会悄悄失效。
+容量核算还要计入临时文件、历史归档和失败重试产生的副本。大量小文件可能先耗尽可用的索引节点，此时即便字节容量尚有余量，创建文件也会失败。挂载点的空间和索引节点可分别用 `df -h`、`df -i` 检查。
 
-### 3.1 确认系统启用新架构
+## 二、控制组如何限制块设备读写
 
-绝大多数较新的发行版（Ubuntu 22.04+、Debian 11+、RHEL/Rocky 9+、CentOS Stream 9）已经默认开启 cgroup v2。
+### 统一层级与控制范围
 
-可以用下面一组命令一次性确认宿主机环境、Docker 识别状态以及当前磁盘使用的 IO 调度器：
+cgroup v1 的块设备控制器称为 `blkio`，可以与内存控制器分属不同层级。cgroup v2 使用统一层级，块设备控制器称为 `io`。这使内核能够结合内存归属与文件系统回写信息，对满足条件的缓冲写入实施控制。
+
+统一层级不等于每个容器都能使用全部控制器。父目录里的 `cgroup.controllers` 列出可用于下级的控制器，`cgroup.subtree_control` 列出已向下级启用的控制器。目标目录是否存在 `io.max`，还取决于沿途各层的配置。
+
+父组的上限由下级共同使用。假设同一设备上父组写上限为 60 MiB/s，两个子组各设 50 MiB/s。一个子组空闲时，另一个仍受 50 MiB/s 约束；同时写入时，两者合计还受父组限制，并不保证各得 30 MiB/s。
+
+| 接口 | 作用范围 | 能回答的问题 | 不能据此推断的结论 |
+| --- | --- | --- | --- |
+| `io.max` | 指定设备及读写方向 | 本级设置了哪些速率上限 | 每秒都能获得该带宽 |
+| `io.weight` | 支持权重的分配机制 | 同级竞争时采用何种相对权重 | 事务必定在某个时限内完成 |
+| `io.stat` | 按设备累计的读写统计 | 采样期间记入了多少字节和操作 | 某个文件已经持久化 |
+| `io.pressure` | 当前组的任务停顿 | 等待 IO 占用了多少时间 | 哪块盘或哪个文件导致等待 |
+
+### 带宽和操作次数的交点
+
+`io.max` 用设备主次号标识目标。`rbps` 和 `wbps` 分别限制每秒读取、写入的字节数，`riops` 和 `wiops` 分别限制每秒读、写操作数。字段值为 `max` 表示本级没有为该项设置上限。
+
+同一方向设置两种约束后，持续吞吐受较紧的一项制约。假设写带宽上限为 50 MiB/s，写操作上限为每秒 800 次，且每次计入限流器的写入大小固定。两项限制相交时，每次写入大小为 `52428800 ÷ 800 = 65536` 字节。
+
+| 假设每次写入大小 | 每秒 800 次对应带宽 | 两项约束下的理论上限 | 先达到的限制 |
+| --- | ---: | ---: | --- |
+| 4 KiB | 3.125 MiB/s | 3.125 MiB/s | 操作次数 |
+| 32 KiB | 25 MiB/s | 25 MiB/s | 操作次数 |
+| 64 KiB | 50 MiB/s | 50 MiB/s | 两项同时达到 |
+| 256 KiB | 200 MiB/s | 50 MiB/s | 写带宽 |
+
+应用的一次 `write()` 不一定对应一次块层操作。文件系统会聚合脏页，块层可能拆分大请求，设备层还可能合并相邻请求。表中的大小指计费位置的请求大小，不能直接用应用缓冲区大小代替。
+
+速率控制允许短时突发。一个很短的采样区间可能包含集中放行的请求，紧接着的区间则可能几乎没有写入。判断持续速率需要覆盖多个调度周期，并确认负载在整个区间都有足够的待写数据。
+
+### 权重生效的必要条件
+
+权重描述竞争时的相对分配，不是预留带宽。通用 `io.weight` 的取值范围为 1 到 10000，默认值为 100。Docker 的 `--blkio-weight` 使用不同的参数范围，运行时还可能使用 BFQ 专用接口，不能用固定换算值推断实际份额。
+
+内核需要相应的分配机制，例如启用组调度的 BFQ 或已配置的 IO 成本控制器。调度器显示 `none` 不能单独证明所有权重机制都不可用，也不表示块层带宽控制被关闭。
+
+验证相对权重需要同一父组下的两个持续负载，访问同一设备并保持请求模式一致。先比较相同权重，再只改变一方权重。若其中一方先达到带宽上限或受 CPU 限制，吞吐比就不能说明权重分配效果。
+
+## 三、从挂载目录定位受控设备
+
+### 宿主机与运行环境
+
+以下示例假设本地 Linux 宿主机使用统一层级，Docker Engine 以特权守护进程方式运行，检查命令位于宿主机初始挂载和控制组命名空间。远程 Docker 客户端所在机器的设备号不能代替守护进程所在节点的设备号。
+
+实验目录 `/srv/io-lab` 假设为已存在的空目录，位于独立测试盘的本地 ext4 文件系统上，允许测试容器写入。实验只使用该目录内的普通文件，不把裸设备挂进容器。以下命令在同一 Bash 会话中执行。
 
 ```bash
-# 1. 输出 cgroup2fs 表示已启用 cgroup v2（tmpfs 表示仍在 v1 或 hybrid）
 stat -fc %T /sys/fs/cgroup
-
-# 2. 确认 Docker 使用的 Cgroup Driver 与 Version
-docker info --format '{{.CgroupDriver}} | v{{.CgroupVersion}}'
-
-# 3. 查看 docker 数据目录所在底层块设备及主次号 (MAJ:MIN)
-findmnt -n -o SOURCE,FSTYPE /var/lib/docker
-lsblk -o NAME,MAJ:MIN,SIZE,TYPE,ROTA,MOUNTPOINT
-
-# 4. 查看目标 NVMe/SSD 当前启用的 IO 调度器
-cat /sys/block/nvme0n1/queue/scheduler
+docker info --format '{{.CgroupDriver}} v{{.CgroupVersion}}'
+cat /sys/fs/cgroup/cgroup.controllers
+root=$(docker info --format '{{.DockerRootDir}}')
+findmnt -T "$root" -o TARGET,SOURCE,FSTYPE,MAJ:MIN
+findmnt -T /srv/io-lab -o TARGET,SOURCE,FSTYPE,MAJ:MIN
+lsblk -o NAME,TYPE,PKNAME,MAJ:MIN,SIZE,MOUNTPOINTS
+df -h /srv/io-lab
 ```
 
-如果你看到第四条命令输出的是 `[none] mq-deadline`，说明该 NVMe 盘当前运行在 `none`（直通无调度）模式下。在这种状态下，`io.max` 绝对限流会立即生效，但基于权重的 `io.weight`（竞争按比例分配）往往不会生效，必须切到支持权重的调度器或使用 `io.max` 硬限流。
+预期文件系统类型为 `cgroup2fs`，Docker 报告版本为 `v2`，根层可用控制器包含 `io`。驱动名用于解释目录布局，使用 `systemd` 或 `cgroupfs` 都不能代替对容器目录的检查。
 
-### 3.2 查询Docker数据盘主次号
+`findmnt -T` 查询包含给定路径的挂载点，即使目录本身并非挂载点也能定位文件系统。数据盘未挂载时，原挂载目录可能落回根文件系统。若返回的来源与预期不符，实验应在创建容器前停止。
 
-Linux cgroup 的底层认的是主次设备号（例如 `259:0`），而不是 `/dev/nvme0n1p1` 这样的路径名。
+### 分区和映射设备的区别
 
-有一处高频陷阱是**误填分区号而非整盘设备号**。在 Docker 与内核 cgroup v2 中，限流规则通常要作用在整块物理磁盘（`TYPE=disk`，如 `/dev/nvme0n1` 或 `/dev/sdb`）上，填分区号（如 `/dev/nvme0n1p1`）在部分内核版本中会直接触发 `invalid argument` 或无法正确统计吞吐。
+假设挂载来源为 `/dev/nvme0n1p1`，父设备为 `/dev/nvme0n1`，整盘主次号为 `259:0`。普通分区与所在磁盘共享请求队列，块控制接口通常要求整盘设备。示例使用父设备，不能把分区号与整盘号混用。
 
-若服务器使用 LVM 或 RAID（如 `/dev/mapper/vg0-data`），需要沿 `lsblk` 确认真正的底层物理设备或 dm 设备节点，避免在虚拟层设错目标。
+整盘规则限制的是指定控制组对该盘的流量，并非给整台宿主机限速。同一容器写入该盘上的两个分区时，两个目录也不会因此各自获得一份独立预算。
 
-### 3.3 区分系统盘与业务数据盘
+逻辑卷、加密映射和软件阵列需要沿设备依赖关系继续检查。给逻辑设备设置一项总上限，与给多个成员盘分别设置相同数值的上限含义不同。镜像写入可能复制到多个成员，条带写入则可能分散到多块盘。
 
-在做整机容量规划时，我习惯先用 `findmnt` 确认三类关键路径各自落在哪块盘上：
+可先在隔离环境写入一个大小已知的文件，比较各层 `io.stat` 增量，再在候选层施加一项限制并重复测试。若逻辑设备和底层设备同时出现计数，同一批数据可能经过两次统计，不能直接相加作为应用写入量。
 
-- `/var/lib/docker`（容器镜像层、OverlayFS 读写层、默认 `json-file` 日志）
-- `/data/db` 或业务持久化卷（数据库文件、消息队列日志、本地缓存）
-- `/data/backup`（备份归档临时目录、压缩输出目录）
+### 不经过本地盘的路径
 
-如果三者全挤在同一块单盘上，那么再精妙的限流也只能“拆东墙补西墙”，上线后要尽早规划数据盘拆分。
+`tmpfs` 中的文件主要占用内存，没有与普通数据卷相同的本地文件回写路径。发生换页时，还可能产生交换设备流量。限制数据盘写带宽并不能约束临时目录大小，挂载容量与容器内存预算需要分别设定。
 
-## 四、容器与Compose限流落地实战
+网络文件系统的持久化发生在远端。客户端本地块设备限额无法直接控制服务端磁盘，客户端缓存、传输速率和服务端队列需要分开观察。卷插件也可能使用远程后端，仅凭 Docker 卷名无法判断设备归属。
 
-搞清楚设备号和调度器后，我们来看看如何在 Docker CLI、Docker Compose 以及运行中容器三个层面精准下发限流规则。
+## 四、按备份窗口计算并设置限额
 
-### 4.1 命令行设置读写上限
+### 从完成期限反推速率
 
-启动一次性备份或数据导出容器时，可以直接通过 `--device-write-bps`、`--device-read-bps`、`--device-write-iops` 和 `--device-read-iops` 锁死上限。
+假设需要在 30 分钟内读取 120 GiB 源文件，生成 60 GiB 归档。预留 5 分钟执行准备、校验和收尾，数据处理阶段剩余 1500 秒。按二进制单位计算，输入至少需要 81.92 MiB/s，输出至少需要 40.96 MiB/s。
 
-下面的例子演示如何把一个备份容器限制在**读 100 MB/s、写 50 MB/s、写 800 IOPS**，并立刻回读内核的 `io.max` 文件验证配置真正生效：
+若读取与写入可以充分重叠，读上限 100 MiB/s、写上限 50 MiB/s 对应的两个理想耗时均为 1228.8 秒。若必须先读完再写，两个阶段合计需要 2457.6 秒，超过处理窗口。相同配置能否满足期限，取决于执行顺序。
+
+同盘流水处理还要求设备同时承受读写。只测顺序读峰值和顺序写峰值，再把两者拼成并发能力，会忽略混合访问的成本。压缩速度、文件数量和同步频率也可能使实际处理时间延长。
+
+压缩后的大小属于估计值。若同一批输入实际生成 90 GiB 输出，即使写入始终达到 50 MiB/s，单是输出就需要约 1843 秒。此时需要调整窗口、减少单批数据量或提供更多存储能力，单独提高读上限没有作用。
+
+### 创建受限测试容器
+
+以下参数使用字节整数，避免不同工具对速率后缀的解释差异。假设本机已有名为 `io-lab:local` 的测试镜像，包含 Bash、`sleep` 和 Flexible I/O Tester 的 `fio`，且没有覆盖示例命令的入口程序。
 
 ```bash
-# 启动带 IO 硬上限的备份容器（注意使用整盘设备路径）
-docker run -d --name nightly-backup \
-  --cpus="1.0" --memory="1g" \
-  --blkio-weight=100 \
-  --device-read-bps /dev/nvme0n1:100mb \
-  --device-write-bps /dev/nvme0n1:50mb \
-  --device-write-iops /dev/nvme0n1:800 \
-  -v /data/backup:/backup \
-  my-backup:latest
-
-# 验证内核层真实写入的 io.max 与 io.weight
-CID=$(docker inspect --format '{{.Id}}' nightly-backup)
-cat /sys/fs/cgroup/system.slice/docker-${CID}.scope/io.max
-cat /sys/fs/cgroup/system.slice/docker-${CID}.scope/io.weight
+dev=/dev/nvme0n1
+key=$(lsblk -dnro MAJ:MIN "$dev" | tr -d ' ')
+cat /sys/block/nvme0n1/queue/scheduler
+docker run -d --name io-lab --pull=never \
+  --mount type=bind,src=/srv/io-lab,dst=/work \
+  --device-read-bps "$dev:104857600" \
+  --device-write-bps "$dev:52428800" \
+  --device-write-iops "$dev:800" \
+  io-lab:local sleep infinity
+docker inspect -f '{{json .Mounts}}' io-lab
 ```
 
-正常情况下，`io.max` 会打印类似 `259:0 rbps=104857600 wbps=52428800 riops=max wiops=800` 的内容。只要你看到了具体的字节数而不是全 `max`，就说明内核已经接管限流。
+示例让主进程保持运行，以便在同一控制组中多次执行测试并读取计数器。`--device-write-bps` 引用宿主机设备来指定限制对象，不需要额外授予容器直接读写设备节点的权限。
 
-顺带提一个容量经验值：给备份或日志压缩任务设定上限时，不要拍脑袋填 `10mb` 导致备份跑不完，也不要填 `500mb` 毫无保护。**建议控制在宿主机实测稳态随机写/顺序写带宽的 20%～30%**，既不耽误凌晨窗口内跑完，又能为在线业务留出充足的安全裕量。
+若源文件和输出目录位于不同设备，读参数应指向源设备，写参数指向目标设备。若还存在独立的临时排序目录，数据可能先写入临时盘再复制到输出盘，仅限制最终文件所在设备无法覆盖中间写入。
 
-### 4.2 Compose与日志轮转协同
+### 由进程定位控制组
 
-日常生产服务大多使用 Docker Compose 管理。要把 IO 限流和日志大小轮转写在一起，防止两个维度各自失控：
+容器目录随驱动、父级切片和运行时配置变化。通过运行中容器的宿主机进程号读取统一层级记录，可以避免拼接固定的 `system.slice` 路径。以下函数同时检查进程状态和目标接口是否可读。
+
+```bash
+locate_io() {
+  local pid rel
+  pid=$(docker inspect -f '{{.State.Pid}}' io-lab) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  rel=$(awk -F: '$1=="0" {print substr($0,4)}' "/proc/$pid/cgroup") || return 1
+  [[ $rel == /* && $rel != / ]] || return 1
+  cg=/sys/fs/cgroup$rel
+  [[ -r $cg/io.max && -r $cg/io.stat ]] || return 1
+  cat "$cg/io.max"
+  cat "$cg/io.stat"
+}
+locate_io
+```
+
+只有定位成功且设备号与挂载关系一致时才继续。目标设备行应包含 `rbps=104857600`、`wbps=52428800` 和 `wiops=800`，读操作次数未限制。字段顺序不是判断条件，空闲设备也可能暂时没有统计行。
+
+若设备行缺失，可将 `docker inspect` 中的 `HostConfig.BlkioDeviceWriteBps` 与内核文件对照。前者反映容器创建参数，后者反映当前组的规则。容器重建后需要重新定位，旧目录或旧计数器不能沿用。
+
+## 五、日志落盘与宿主机任务的隔离
+
+### 编排配置与日志轮转
+
+以下 Compose 服务与命令行容器是两种替代配置，实验时只运行一种。服务名不一定等于实际容器名，采用 Compose 时可用 `docker compose ps -q worker` 获取容器标识，替换后续命令中的 `io-lab`。
 
 ```yaml
 services:
-  order-api:
-    image: registry.internal/order-api:2.4
+  worker:
+    image: io-lab:local
+    command: ["sleep", "infinity"]
+    volumes:
+      - type: bind
+        source: /srv/io-lab
+        target: /work
+        bind:
+          create_host_path: false
     blkio_config:
-      weight: 800
+      device_read_bps:
+        - {path: /dev/nvme0n1, rate: 104857600}
+      device_write_bps:
+        - {path: /dev/nvme0n1, rate: 52428800}
+      device_write_iops:
+        - {path: /dev/nvme0n1, rate: 800}
     logging:
       driver: json-file
       options:
-        max-size: "100m"
-        max-file: "5"
+        max-size: "20m"
+        max-file: "3"
         mode: "non-blocking"
-  backup-worker:
-    image: registry.internal/backup-worker:1.2
-    blkio_config:
-      weight: 100
-      device_read_bps:
-        - { path: /dev/nvme0n1, rate: "100mb" }
-      device_write_bps:
-        - { path: /dev/nvme0n1, rate: "40mb" }
-      device_write_iops:
-        - { path: /dev/nvme0n1, rate: 500 }
+        max-buffer-size: "4m"
 ```
 
-注意 `order-api` 的日志配置里加了 `mode: "non-blocking"` 和 `max-buffer-size: "4m"`。当磁盘突发高延迟时，它可以避免 `dockerd` 写日志阻塞反过来把业务容器的 `stdout` 管道堵死，代价是极端情况下允许丢弃极少量非关键日志。
+`max-size` 指定单个日志文件的轮转阈值，`max-file` 约束保留文件数量，包含当前文件。两者的乘积适合估算容量量级，不是严格的磁盘配额。单条记录长度、编码开销和轮转时机都会影响实际占用。
 
-### 4.3 运行中容器动态调整限流
+假设编码后的日志持续以 2 MiB/s 增长，按每份约 20 MiB 估算，每隔约 10 秒就需要轮转。保留三份时，刚轮转后的当前文件接近空白，能够追溯的历史约为两份完整文件的时长，而非固定的 30 秒。
 
-如果白天线上突然发现某个容器正在猛写临时文件，不想重启服务怎么应急？
+轮转不减少源端每秒生成的字节数。重复错误堆栈可以按错误类型聚合，保留首次样本及窗口内计数；需要逐条留存的审计事件则需要具备确认、重试和持久化能力的传输路径，不能依赖短期轮转文件。
 
-需要注意一个 Docker 工具链的限制：`docker update` 支持动态修改 `--blkio-weight`，但**目前不直接支持在线修改 `--device-write-bps` / `--device-write-iops`**。
+### 阻塞与丢失的取舍
 
-应急时，你可以直接向该容器对应的 cgroup v2 `io.max` 文件写入新规则（秒级生效、无需重启容器），事后再把变更固化进 Compose 文件：
+阻塞模式下，日志驱动处理速度不足可能使输出管道逐渐填满，进而阻塞应用写日志的线程。非阻塞模式在应用与驱动之间增加有限缓冲，缓冲填满后新消息可能被丢弃，丢失量取决于积压持续时间。
 
-```text
-# 格式：<MAJ>:<MIN> rbps=<值|max> wbps=<值|max> riops=<值|max> wiops=<值|max>
-# 应急：将容器写带宽瞬间压制到 20 MB/s、写 IOPS 压到 300
-echo "259:0 wbps=20971520 wiops=300" > /sys/fs/cgroup/system.slice/docker-<CID>.scope/io.max
+假设缓冲初始为空，可用容量为 4 MiB，生产速率为 6 MiB/s，消费速率为 2 MiB/s。忽略消息边界和额外开销，净增长为 4 MiB/s，约一秒后缓冲就会填满。增加容量只能延长可吸收的突发时间。
 
-# 恢复：重新放开写上限
-echo "259:0 wbps=max wiops=max" > /sys/fs/cgroup/system.slice/docker-<CID>.scope/io.max
-```
+实际日志路径可从 `docker inspect` 的 `LogPath` 和 `HostConfig.LogConfig` 核对。对 `json-file` 文件的轮转应交由驱动管理，外部直接截断可能破坏读取状态。更改守护进程的日志默认值也不会自动改写已创建容器的配置。
 
-这种方式属于热修补，如果容器重建，`io.max` 会回到启动时的配置，所以处理完故障务必记得同步更新编排模板。
+### 宿主机任务单独计费
 
-## 五、日志写入与备份任务的隔离方案
-
-只限住容器进程本身，并不能根治所有磁盘 IO 事故。在真实生产节点上，日志落盘与宿主机侧的定时备份脚本同样是“隐形杀手”，必须配套三层隔离策略。
-
-### 5.1 容器标准日志的限速与切割
-
-前文提到，`json-file` 日志由 `dockerd` 写入。因此必须在 `/etc/docker/daemon.json` 里做好全局默认切割，并确保 Docker 使用 `systemd` cgroup 驱动，方便统一通过 systemd 管理 `docker.service` 与容器 slice：
-
-```json
-{
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "50m",
-    "max-file": "3",
-    "mode": "non-blocking",
-    "max-buffer-size": "4m"
-  },
-  "storage-driver": "overlay2"
-}
-```
-
-如果某类高吞吐服务的日志量实在惊人（每秒数万行），不要继续让 `dockerd` 用同步 `json-file` 硬扛磁盘，而是应该把日志写入独立挂载的轮转文件，或者切到 `fluentd` / `journald` / 内存队列采集器，把序列化与批量刷盘彻底卸载出核心业务链路。
-
-### 5.2 离线备份任务的权重降级
-
-很多团队的数据库备份、日志打包并不是跑在 Docker 容器里，而是直接挂在宿主机的 `crontab` 或 `systemd timer` 上。
-
-这种宿主机脚本同样可以被 cgroup v2 管住！只要用 `systemd` unit 或 `systemd-run --scope` 拉起，就能丝滑限制它的读写带宽与权重：
+由定时器启动的本机归档脚本不属于应用容器。若执行主体是本机服务，可在对应的 systemd 服务单元中配置设备限制。以下片段假定脚本已存在且直接启动本地读写进程，数值使用无后缀的字节速率。
 
 ```ini
-# /etc/systemd/system/nightly-backup.service
-[Unit]
-Description=Throttled Nightly Backup Job
-
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/run-backup.sh
 IOAccounting=yes
-IOWeight=10
-IOReadBandwidthMax=/dev/nvme0n1 100M
-IOWriteBandwidthMax=/dev/nvme0n1 40M
-IOWriteIOPSMax=/dev/nvme0n1 500
+IOReadBandwidthMax=/dev/nvme0n1 104857600
+IOWriteBandwidthMax=/dev/nvme0n1 52428800
+IOWriteIOPSMax=/dev/nvme0n1 800
 ```
 
-而如果备份任务本身打成容器镜像运行，可以在 `Dockerfile` 中把 `ionice` / 限速压缩工具（如 `pv` 或 `gzip` 低级别压缩 `-1`）默认封装进入口脚本，避免高压缩率既耗 CPU 又憋出大块突发落盘：
+若脚本仅调用 `docker run`，客户端向守护进程提交创建请求，真正的备份进程通常位于另一个控制组。限制客户端服务不等于限制新容器。可用 `systemctl show -p ControlGroup` 对照容器进程的控制组路径。
 
-```dockerfile
-FROM alpine:3.20
-RUN apk add --no-cache util-linux tar zstd pv bash
-RUN adduser -D -u 10001 backup
-COPY --chmod=755 run-backup.sh /usr/local/bin/run-backup.sh
-USER backup
-# 默认以 idle IO 优先级运行，配合容器 cgroup io.max 双保险
-ENTRYPOINT ["ionice", "-c", "3", "/usr/local/bin/run-backup.sh"]
+类似地，数据库客户端发出导出查询时，源数据读取可能由数据库服务进程完成，导出程序只负责接收结果并写文件。对导出容器设置读上限不会自动约束数据库的扫描速率，源端还需要分批查询或限制导出并发。
+
+## 六、用对照实验验证读写限速
+
+### 固定负载与对照条件
+
+实验以空闲的专用测试节点为前提，测试目录至少预留 2 GiB 可用空间及文件系统所需余量。下列任务会反复覆盖指定的 1 GiB 普通文件，不能指向已有业务文件。直接读写要求文件系统支持相应的对齐方式。
+
+基线组使用相同镜像、挂载及命令创建容器，但省略三个设备限制参数。基线和受限组分时运行，每轮只保留一个写入进程。记录镜像版本、内核、文件系统、设备拓扑与父组限制，避免把环境变化误判为限流效果。
+
+```bash
+run_case() {
+  docker exec io-lab fio --name="$1" --filename=/work/probe.bin \
+    --rw="$2" --bs="$3" --direct="$4" --ioengine=psync \
+    --size=1G --numjobs=1 --time_based=1 --runtime=60 \
+    --end_fsync=1 --group_reporting
+}
+run_case large write 256k 1
+run_case small randwrite 4k 1
+run_case cached write 256k 0
 ```
 
-这种“镜像内 `ionice` + 编排层 `io.max`”的双保险非常稳妥，哪怕有人临时忘了传限流参数，`ionice -c 3`（Idle 级别）也会尽量在盘空闲时才发 IO。
+三条调用分别测试直接顺序写、直接随机写和缓冲顺序写。为了配合采样，每次单独执行一条调用，等回写趋稳再开始下一轮。同步引擎每次等待一次操作完成，若基线达不到设定上限，实验无法证明该上限起了作用。
 
-### 5.3 数据库与业务盘物理拆盘
+直接读测试需要预先完整写入测试文件。限时任务可能在覆盖整个文件之前结束，未写入的预分配区域可能直接返回零。可先用同一写入命令去掉 `--time_based` 和 `--runtime`，完成一遍全量写入，再执行 `run_case source read 256k 1`。
 
-软件层面的 IO 限流再精细，也有一个绕不开的物理底线：**当核心数据库（MySQL/PostgreSQL/Elasticsearch）和日志备份共享同一块物理盘时，写入放大与磁头/Flash 垃圾回收（GC）仍会互相拖累**。
+若要区分两种写限制，可再建立仅有写带宽限制、仅有写次数限制的两组。对每种块大小分别比较四组结果，保持访问顺序不变。直接把大块顺序写与小块随机写对比，同时改变了两个变量，无法单独归因于请求大小。
 
-在资源预算允许的前提下，建议按“优先级与读写形态”拆分独立云盘或物理盘：
+### 采集同一设备的增量
 
-| 数据类别 | 推荐磁盘介质 | 限流策略 | 核心关注指标 |
-| :--- | :--- | :--- | :--- |
-| 核心数据库数据目录 | 独占高性能 SSD / NVMe | 不设硬上限，高权重隔离 | 写延迟 P99、IOPS 利用率 |
-| 业务容器镜像与根目录 | 系统盘或常规 SSD | 配合 `daemon.json` 限日志 | 剩余空间、`dockerd` IO |
-| 访问日志与归档备份 | 独立低成本盘 / 对象存储 | `io.max` 硬限 20%～30% | 吞吐上限、PSI `full` |
-| 临时计算与导出目录 | 独立本地盘或 `tmpfs` | 严格限制大小与写带宽 | 防止撑满宿主机根分区 |
+以下采样器在已定位 `cg` 和 `key` 的宿主机会话运行，另一个终端启动单项负载。待目标设备有统计行且负载进入稳定阶段后开始采样。采样区间必须完整落在任务执行期间，不能跨越容器重启。
 
-拆盘配合 cgroup 限流，才是彻底告别半夜 `iowait` 报警的治本方案。
-
-## 六、压测验证方法与监控指标体系搭建
-
-IO 限流配上去之后，绝对不能凭感觉觉得“应该生效了”。你必须亲手在测试环境做一次压测，确认内核确实按设定阈值踩下了刹车，同时把监控指标接进告警平台。
-
-### 6.1 用fio复现IO抢占与限流
-
-验证 `io.max` 是否有效，最靠谱的工具是 `fio`。注意测试时加上 `--direct=1` 验证直通限流，再去掉它（或加 `--fsync=1`）验证 Buffered IO 写回限流：
-
-```text
-# 场景 A：不加限流，大块顺序写打满测试盘
-write: IOPS=2140, BW=535MiB/s (561MB/s), slat/clat avg=18.4ms, p99=62.1ms
-
-# 场景 B：挂载 --device-write-bps /dev/nvme0n1:50mb --device-write-iops /dev/nvme0n1:800
-write: IOPS=199, BW=49.8MiB/s (52.2MB/s), clat avg=201ms (容器内部受限排队)
-# 同时观察宿主机核心业务容器延迟：p99 从 62ms 回落并稳定在 3.4ms
-
-# 场景 C：读取 cgroup v2 io.stat 核对实际累计字节数与操作数
-259:0 rbytes=12582912 wbytes=2147483648 rios=384 wios=8192 dbytes=0 dios=0
+```bash
+python3 - "$cg" "$key" <<'PY'
+import sys, time
+from pathlib import Path
+p = Path(sys.argv[1]) / 'io.stat'
+def sample():
+    for line in p.read_text().splitlines():
+        dev, *fields = line.split()
+        if dev == sys.argv[2]:
+            return time.monotonic(), dict(x.split('=', 1) for x in fields)
+    raise SystemExit('device missing')
+t, a = sample()
+time.sleep(20)
+u, b = sample()
+for k in ('rbytes', 'wbytes', 'rios', 'wios'):
+    delta = int(b[k]) - int(a[k])
+    if delta < 0:
+        raise SystemExit('counter reset')
+    scale = 1048576 if k.endswith('bytes') else 1
+    print(k, round(delta / (u - t) / scale, 3), 'MiB/s' if scale > 1 else 'IOPS')
+PY
 ```
 
-从压测结果可以清晰地看到一个现象：启用限流后，**被限流容器内部的 `clat` 延迟会升高**（这是正常现象，因为内核在替宿主机拦截它的超额请求），而**同节点核心业务容器的 P99 延迟则大幅回落**。
+假设两次采样相隔恰好 20 秒，`wbytes` 增加 1048576000，`wios` 增加 4000。计算得到写带宽为 50 MiB/s，写操作速率为每秒 200 次，平均每次为 256 KiB。这组假设计数符合带宽先达到上限的模型。
 
-千万不要看到备份容器自己变慢就误以为出了故障——变慢正是限流生效的证明。
+若相同时间内只增加 65536000 字节，却增加 16000 次写操作，则平均每次为 4 KiB，写入速率为 3.125 MiB/s。此时单独提高带宽上限没有解决次数约束，观察两个计数器可以区分这两种情况。
 
-### 6.2 读取统计判断限流
+统计平均值不能还原请求大小分布。大块数据写与小块元数据写同时存在时，平均大小可能接近交点，但没有任何单次写入恰好等于这个值。判断瓶颈仍需要结合单项限额对照组。
 
-在生产节点上，相比用 `iostat` 只看整块盘的宏观数字，读取每个容器的 `io.stat` 以及系统级 PSI（Pressure Stall Information）文件更有诊断价值。
+### 缓冲写入的时间边界
 
-下面这段轻量 Python 采集脚本无需任何第三方依赖，直接从 `/proc` 和 `/sys/fs/cgroup` 读取关键指标并输出结构化 JSON，非常适合挂进运维巡检或自定义 Exporter：
+普通缓冲写入可以在数据复制到页缓存后返回。后台回写、内存压力和显式同步都可能使脏页进入设备队列。`--end_fsync=1` 在写阶段结束时请求同步，测试报告中的写阶段带宽不一定包含全部收尾等待。
 
-```python
-import json, pathlib
+对照实验应同时记录命令从启动到退出的耗时、写入阶段的设备增量和退出后的剩余回写。按应用报告的逻辑写入量除以总耗时，得到任务视角的平均速率；按设备计数差计算的则是控制组视角的速率。
 
-def read_psi():
-    out, p = {}, pathlib.Path("/proc/pressure/io")
-    if p.exists():
-        for ln in p.read_text().splitlines():
-            ps = ln.split()
-            out[ps[0]] = {k: float(v) for s in ps[1:] if "=" in s for k, v in [s.split("=")]}
-    return out
+限时循环反复覆盖同一文件时，一个脏页在回写前可能被多次修改。只有最后的内容需要写出，因而即使最终同步完成，应用累计写入量也可能明显高于设备写入量。要比较一次性归档，应改为完整顺序写一遍，不循环覆盖。
 
-def read_io(cid):
-    b = pathlib.Path(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope")
-    return {
-        "stat": (b / "io.stat").read_text().strip() if (b / "io.stat").exists() else "",
-        "max": (b / "io.max").read_text().strip() if (b / "io.max").exists() else "",
-    }
+`O_DIRECT` 主要改变文件数据经过页缓存的方式，不等价于断电持久化保证。文件创建、扩展和重命名仍可能涉及元数据更新。需要验证归档可恢复性时，还应单独检查同步错误、校验结果以及恢复流程。
 
-if __name__ == "__main__":
-    print(json.dumps({"psi_io": read_psi()}, ensure_ascii=False))
+## 七、解释回写归属与压力指标
+
+### 文件归属可能发生迁移
+
+内核对文件缓存页进行内存记账，而回写归属与文件的索引节点有关。多个控制组持续修改同一文件时，某些脏页可能来自当前回写归属之外的组。内核可以根据一段时间内的写入情况调整归属，不会逐条按日志来源拆账。
+
+验证这种差异时，可先让两个容器分别写不同文件，再改为共同追加同一个文件，保持写入总量与同步周期一致。比较两个组的写入增量以及整盘变化。共享文件的统计偏差不宜解释为某个容器绕过了带宽限制。
+
+缓冲写回还依赖内核配置、内存与 IO 控制器以及文件系统支持。ext4、XFS 和 Btrfs 等文件系统具有控制组回写支持，但实际路径还可能经过叠加层。缺少相应支持时，回写可能记入根组，容器统计不足以覆盖整盘写入。
+
+观察 `memory.stat` 中的 `file_dirty` 和 `file_writeback` 可以区分尚未写出的脏数据与正在回写的数据。若脏页持续增加而设备速率已接近上限，应用生成数据的速度可能超过排空速度，后续写入可能因脏页节流而停顿。
+
+### 区分局部与全局停顿
+
+压力停顿信息（PSI）描述任务因资源等待而无法推进的时间。容器目录下的 `io.pressure` 对应当前组，`/proc/pressure/io` 对应系统范围。只有内核启用了相关统计且接口可读时，才能把这些指标用于比较。
+
+```bash
+cat "$cg/io.pressure"
+cat /proc/pressure/io
+grep -E '^(file_dirty|file_writeback) ' "$cg/memory.stat"
+grep -E '^(Dirty|Writeback):' /proc/meminfo
+iostat -x -y 1 5
 ```
 
-如果你使用的是 cAdvisor + Prometheus，在开启 cgroup v2 后可以直接关注容器级别的读写字节增量指标，以及宿主机节点导出器 `node_exporter` 暴露的 PSI 指标（`node_pressure_io_waiting_seconds_total`）。
+`some` 表示范围内至少有一个任务因 IO 停顿，`full` 表示范围内所有非空闲任务同时因 IO 停顿。单进程备份组可能出现很高的 `full`，此时在线服务仍可正常运行。系统级与容器级百分比不能相加。
 
-### 6.3 宿主机IO延迟与PSI告警
+`avg10`、`avg60`、`avg300` 是不同时间尺度的平滑平均值。若需要精确对应某次实验区间，可用 `total` 的微秒增量除以区间微秒数。假设 20 秒内 `some total` 增加 1500000 微秒，则该区间的停顿时间占比为 7.5%。
 
-传统的 `%util` 在多队列 NVMe 盘上经常失真（盘显示 100% 忙，其实远没跑满；或者延迟已飙高，但 `%util` 只有 50%）。
+`iostat` 由 sysstat 工具包提供，`w_await` 描述写请求的平均等待与服务时间，不能当作 P99。多队列设备的 `%util` 也不表示剩余带宽比例。业务提交延迟应从服务端直方图或逐次请求记录计算。
 
-结合 PSI 指标和实际读写延迟配置告警，误报率会低很多：
+CPU 的 `iowait` 反映特定条件下处理器空闲时间的记账，不是单块磁盘的繁忙度。判断共享存储干扰时，需要在一致的请求负载下比较业务延迟、设备排队和备份速率，而不能从一个 CPU 百分比确定写入来源。
 
-| 告警指标 | 采集路径 | 健康参考 | 严重告警阈值 |
-| :--- | :--- | :--- | :--- |
-| PSI `some avg10` | `/proc/pressure/io` | < 2% | > 15%（持续 3 分钟） |
-| PSI `full avg10` | `/proc/pressure/io` | < 0.5% | > 5%（持续 2 分钟） |
-| NVMe 写延迟 P99 | `iostat -xz` / exporter | < 5 ms | > 25 ms（持续 3 分钟） |
-| 脏页总量 `Dirty` | `/proc/meminfo` | < 100 MB | > `dirty_bytes` 的 80% |
-| `dockerd` 写速率 | `docker.service` `io.stat` | < 10 MB/s | > 60 MB/s（疑似日志风暴） |
+## 八、根据观测结果调整隔离策略
 
-其中 `full avg10` 最具杀伤力：它表示过去 10 秒内，有百分之多少的时间**所有非空闲任务都在等待 IO 而无法推进**。一旦它超过 5%，用户通常已经开始感知到明显的接口卡顿了。
+### 识别偏差所在层级
 
-## 七、页缓存回写与文件系统边界
+同一个现象可能对应不同原因。例如备份吞吐低于上限，既可能是父组预算不足，也可能是源端读取缓慢。先确认请求是否实际到达目标设备，再改变一项参数，能够缩小原因范围。
 
-很多运维朋友配完 `--device-write-bps` 后兴冲冲跑了个 `dd if=/dev/zero of=test.bin bs=1M count=2048`，结果发现 `dd` 居然 1 秒不到就“成功返回”，速度高达 2 GB/s！然后怀疑限流失效。
+| 观察结果 | 优先检查 | 区分方法 |
+| --- | --- | --- |
+| 应用写入快，设备增量小 | 缓冲或重复覆盖 | 改为单遍写入并计入同步耗时 |
+| 整盘写入高，应用组增量小 | 日志驱动或独立采集进程 | 对照日志目录和写入进程所属组 |
+| 写带宽偏低，操作次数接近上限 | 小请求占比 | 保持负载一致，仅调整次数限制 |
+| 两种速率均低，任务仍慢 | 父级约束、压缩或远端读取 | 检查祖先规则并分别计时处理阶段 |
+| 设备限额有效，事务尾延迟仍高 | 共享队列、同步刷新或其他瓶颈 | 在相同业务流量下暂停归档做对照 |
+| 可用空间持续减少 | 保留周期或文件未释放 | 比较挂载点占用、目录大小和打开文件 |
 
-其实，这正是 Buffered IO 和文件系统边界最容易让人误解的地方。
+删除仍被进程打开的日志文件，只会移除目录项。最后一个引用释放前，数据块可能继续占用空间。若 `df` 与 `du` 的变化不一致，可在宿主机用 `lsof +L1` 检查已解除链接的打开文件，再按日志组件支持的方式重新打开文件。
 
-### 7.1 为何限速后写盘依然卡顿
+### 变更前后保留对照
 
-原因在于 `dd` 默认不带 `oflag=direct` 或 `conv=fsync`。它写进的是内核的 **Page Cache（内存页缓存）**，只要内存够大，前端 `write()` 系统调用会瞬间完成。
+运行时支持的更新参数可通过 `docker update --help` 核对。支持修改权重并不表示支持逐设备调整带宽。长期配置应由负责创建容器的编排定义管理，并在重建后复查设备映射与控制组规则。
 
-真正的限流发生在**内核脏页到达阈值开始向物理盘刷盘（Writeback）的那一刻**。如果你想在测试中立刻看到限速效果，必须加上 `conv=fdatasync` 或 `oflag=direct`。
+在具有管理权限的隔离实验中，可直接修改已确认的 `io.max` 设备行。以下示例只适用于原写上限确认为 50 MiB/s、每秒 800 次的测试组。两段函数分别执行变更与恢复，定义函数不会自动修改规则。
 
-反过来，如果某个备份容器疯狂写大文件且从不 `fsync`，虽然最终落盘速度被 `io.max` 压住了，但海量脏页可能迅速撑高容器内存水位，并在 `dirty_ratio` 触顶时触发全局同步回写（Direct Reclaim / Throttle），依然可能短时拖慢同节点其他进程。
+```bash
+set_lab_write() {
+  locate_io || return 1
+  [[ $key =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  [[ -w $cg/io.max ]] || return 1
+  printf '%s wbps=%s wiops=%s\n' "$key" "$1" "$2" > "$cg/io.max" || return 1
+  cat "$cg/io.max"
+}
+reduce_lab() { set_lab_write 20971520 300; }
+restore_lab() { set_lab_write 52428800 800; }
+```
 
-### 7.2 不同文件系统回写差异
+调用 `reduce_lab` 后，写带宽降为 20 MiB/s，写操作降为每秒 300 次，未指定的读字段保持原值。完成同一负载的对照后调用 `restore_lab`。若原值不同，应按变更前记录恢复，不能用全部设为 `max` 代替回滚。
 
-cgroup v2 对 Buffered IO 的异步回写记账，高度依赖内核配置（`CONFIG_CGROUP_WRITEBACK=y`）以及底层文件系统支持：
+直接写入只改变当前控制组，管理程序重新应用配置或容器重建都可能覆盖改动。若测试期间进程标识、设备号或挂载来源发生变化，应停止比较并重新建立基线，避免把不同实例的结果合并。
 
-- **ext4 和 btrfs**：对 cgroup v2 异步回写支持最为成熟，绝大多数 4.15+ / 5.x 内核都默认良好工作。
-- **XFS**：早期 4.x 内核对 cgroup writeback 支持不完整，升级到 5.10+ / 5.15+ 内核后表现已经稳定很多。但要注意 XFS 日志（journal）元数据提交属于共享路径，极端小文件狂写仍可能产生局部锁竞争。
-- **tmpfs / 某些网络文件系统**：不走常规块设备回写路径，`io.max` 对它们基本无效；如果挂载了 NFS 或本地 tmpfs，必须改用配额或应用层限速。
+### 以两类任务共同验收
 
-### 7.3 直通读写与同步取舍
+最终对照包括三种状态：仅在线服务运行、在线服务与不限速归档并行、在线服务与受限归档并行。固定请求到达速率、数据集、并发数和缓存预热方式，每轮记录完成请求数、错误率、提交延迟分布和归档完成时间。
 
-对于不同特征的业务容器，我通常建议按写入模式做针对性取舍：
+若请求数下降或超时增多，只统计成功请求的 P99 可能显得更低。比较时需要同时列出超时和失败数量，并按同一统计区间汇总直方图，不能对多个时间段的 P99 直接取平均作为整体分位数。
 
-- **备份、日志打包、离线归档**：尽量在应用层采用低速流式写入，或者挂载 `io.max` 限制并搭配较低的内核脏页比例（例如调小 `vm.dirty_background_bytes` 与 `vm.dirty_bytes`），防止一次攒出几个 GB 的脏页洪峰。
-- **MySQL / PostgreSQL 等核心库**：通常自身使用 Direct IO 或严格控制 `fsync` 频率，不建议对其随意加过紧的 `io.max` 硬上限（容易卡死 Checkpoint 导致主从延迟暴增），更适合靠独立磁盘或高 `io.weight` 保障优先级。
+按前述 30 分钟窗口，验收还要包含归档校验与收尾。若受限后提交延迟符合业务目标，但归档不能按时完成，可尝试错开检查点、采用增量备份或把归档输出迁到独立设备，再用相同负载复测。
 
-## 八、六个高频坑与上线前检查清单汇总
-
-最后把我们在容器生产节点落地 cgroup v2 IO 限流时踩过的六个高频坑，以及变更前必须逐项核对的清单整理出来，方便团队直接复用。
-
-### 8.1 线上踩过的六个高频坑
-
-下面六类问题几乎涵盖了 90% 的“配了限流却还是被拖垮”事故：
-
-| 序号 | 高频坑表现 | 根本原因 | 正确做法 |
-| :--- | :--- | :--- | :--- |
-| 1 | 限流后容器疯狂打日志仍爆盘 | `stdout/stderr` 由 `dockerd` 写入，不归容器 `io.max` 管 | 配合 `daemon.json` 轮转、`non-blocking` 或换采集器 |
-| 2 | 设置 `blkio-weight` 完全没效果 | NVMe 默认调度器为 `none`，不支持权重抢占分配 | 切用 `io.max` 硬限速，或评估开启支持的调度器 |
-| 3 | 指定 `/dev/nvme0n1p1` 报错或失效 | cgroup 需填写整盘设备节点而非具体分区 | 用 `lsblk` 查 `TYPE=disk` 的整盘路径与 `MAJ:MIN` |
-| 4 | `dd` 测速远超配置的 BPS 上限 | 普通写入先落 Page Cache，未触发异步回写或直通 | 测试加 `oflag=direct` 或 `conv=fsync` 验证真落盘 |
-| 5 | `docker update` 改 BPS 报不支持 | CLI 目前不支持热更新 `--device-write-bps` | 应急直接写 `io.max` 文件，事后固化至 Compose |
-| 6 | 混部单盘限死备份仍卡核心库 | 元数据/Journal/SSD GC 共享物理盘通道 | 核心库与归档备份物理拆盘，软件限流做双保险 |
-
-### 8.2 灰度与上线前检查清单
-
-向生产节点推广磁盘 IO 限流之前，建议按以下七项逐一过检：
-
-| 类别 | 检查项 | 验收标准 |
-| :--- | :--- | :--- |
-| 环境确认 | cgroup v2 与内核版本 | `stat -fc %T /sys/fs/cgroup` 返回 `cgroup2fs` |
-| 驱动一致 | Docker Cgroup Driver | 与 systemd 保持一致（`native.cgroupdriver=systemd`） |
-| 设备定位 | 数据盘整盘设备号 | 核对 `/var/lib/docker` 与数据卷对应的 `MAJ:MIN` |
-| 调度策略 | 块设备 IO 调度器 | 确认当前是 `none`、`mq-deadline` 还是 `bfq` |
-| 日志保护 | 全局 `daemon.json` 配置 | 已配置 `max-size`、`max-file` 与 `mode: non-blocking` |
-| 实测验收 | `fio` 压测与 `io.stat` 核对 | 被限容器稳压在目标阈值，同节点业务延迟平稳 |
-| 观测告警 | PSI 与宿主机脏页水位 | 接入 `some/full avg10`、P99 写延迟和 `dockerd` 速率 |
-
-### 8.3 突发故障时的应急解除步骤
-
-若参数过紧影响批处理窗口，无需重启节点。直接向容器 `io.max` 写入 `259:0 rbps=max wbps=max riops=max wiops=max` 即可秒级解除，零中断恢复。
-
-事后结合 `io.stat` 和 PSI 曲线将上限回调至实测吞吐的 20%～30%，并固化回 Compose 配置。把 `io.max`、日志轮转与物理拆盘做好，才能彻底告别半夜 `iowait` 报警。
+独立挂载点未必代表独立存储资源。两个逻辑卷可能共享物理盘，两块云盘也可能共享实例带宽。只有确认实际竞争位置，并且在线请求与备份期限同时满足约束，才能据此确定可用的限流配置。

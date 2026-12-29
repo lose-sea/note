@@ -1,379 +1,387 @@
 # Docker 离线 OCI 镜像包实战：skopeo 增量同步与校验分发
 
-> 去年给一家金融客户的隔离区升级云原生平台，14 个业务镜像用 `docker save` 打成 28GB 的 tar 包，只改一个服务也要全量拷贝、逐台重算校验。
-> 更难受的是某次传输中 tar 遇到磁盘坏块截断，离线节点 `docker load` 跑到 92% 才报 `unexpected EOF`，回滚折腾了四小时。
-> 后来我换成 `skopeo` 加 OCI 布局与分层增量包，单次发布从 28GB 压到 190MB，下面把踩过的坑和校验方案摊开讲。
+同一份镜像有两种不同的交付需求：空白节点需要完整镜像，已有基础层的隔离区只需要补齐缺失对象。两者的区别取决于接收端能提供哪些字节，而不是镜像标签相隔几个版本。
 
-## 一、从传统导出到OCI镜像规范
+以订单服务从 `r1` 更新到 `r2` 为例。假设两个版本共用一个运行环境，只有应用二进制发生变化。离线介质可以省去相同的基础层，但仍须携带新入口、变化的配置和清单，才能确定新版本如何启动。
 
-`docker save` 导出的是面向 Docker Daemon 的私有归档，把所有层打成一整包，换版本就得全量重来。Docker 24 虽兼容 OCI 归档，但在离线同步、多架构镜像与跨运行时导入里，直接管理 OCI Image Layout 灵活得多。
+## 一、离线镜像包的结构与边界
 
-我们的流水线完全绕开 `docker daemon` 导出：CI 机用 `skopeo copy` 把镜像拉到统一的 `dir:` 内容缓存，再按哈希清单拼出增量包，经单向摆渡通道进入隔离区。
+### 完整归档与增量包
 
-### 1.1 为什么放弃整包导出
+`docker save` 将本地镜像及相关层导出为归档。一次导出多个标签时，共用层不一定重复存储。但命令没有接收端库存参数，不能根据另一台机器上已有的内容决定省略哪些层。
 
-传统 `docker save` 最大的痛点不是慢，而是不可增量。只改最顶上的业务代码层，重新 `save` 的 tar 依然跟全量一样大，因为 tar 没有内容寻址索引，无法只搬缺失 blob。
+同样，`skopeo copy` 写出完整 OCI 归档时，也不会自动生成跨版本补丁。把归档换成目录的价值在于可以按文件访问独立对象，不必先拆开上一版的整个 tar 文件。
 
-另一个坑是架构耦合。同一 Tag 常包含 `linux/amd64` 与 `linux/arm64` 两份清单，旧版 `docker save` 只能拿到本机架构，到信创节点一跑就报 `exec format error`；`skopeo` 原生认识 manifest list，可精确选择或保留多架构清单。
+| 交付形式 | 入口与组织方式 | 消费方式 | 对基线的依赖 |
+| --- | --- | --- | --- |
+| `docker-archive:` | Docker 保存格式的归档 | `docker load` | 完整归档可独立导入 |
+| `oci:` | OCI 布局目录，入口为 `index.json` | 按名称读取镜像或遍历描述符 | 本文要求所有引用都在本地 |
+| `oci-archive:` | 用 tar 封装 OCI 布局 | 由支持该格式的工具读取 | 完整归档可独立交付 |
+| `dir:` | containers/image 定义的目录格式 | 通过对应传输接口读取 | 不能套用 OCI 目录路径规则 |
+| 自定义增量 tar | 新版入口文件和新增对象 | 先与指定基线合并，再验证 | 依赖被省略的对象 |
 
-### 1.2 OCI 布局的目录结构
-
-OCI Image Layout 标准极简：根目录只有 `oci-layout` 版本声明、`index.json` 入口索引，以及 `blobs/sha256/` 下按摘要命名的二进制块。文件内容由文件名中的 sha256 唯一决定，同内容跨镜像天然只存一份。
+这里的基线指隔离区保留的、经过校验的只读 OCI 目录。容器正在运行不代表基线存在。运行时可能只保留了解包后的文件系统快照，无法从中直接取回原始压缩层。
 
 ```mermaid
-flowchart LR
-    REG[源镜像仓库 Registry] -->|skopeo copy --all| CACHE[CI机 dir 缓存 /data/oci-cache]
-    CACHE --> DIFF[差异比对与增量分类]
-    DIFF -->|新增 blobs| DELTA[增量交付包 tar + sha256]
-    DIFF -->|存量 blobs| BASE[基线只读缓存]
-    DELTA --> USB[单向摆渡介质]
-    USB --> VERIFY[隔离区校验器]
-    VERIFY --> TAR[合并为 OCI Archive]
-    TAR --> CTR[containerd 导入 k8s.io]
-    TAR --> HARBOR[内网 Harbor 中转]
+flowchart TD
+    A[源仓库固定摘要] --> B[新版完整 OCI 目录]
+    B --> C[按摘要计算差集]
+    D[已确认的基线库存] --> C
+    C --> E[新版入口与差集对象]
+    E --> F[签名核验与归档检查]
+    F --> G[独立暂存目录]
+    H[隔离区只读基线] --> G
+    G --> I{引用完整且平台符合要求}
+    I -->|通过| J[推送内网仓库或转换归档]
+    I -->|失败| K[保留旧版并列出缺失对象]
 ```
 
-理解目录结构是做增量同步的前提：`index.json` 指向 manifest descriptor，manifest 再指向 config 与若干 layer descriptor，每个 descriptor 都带 `digest` 和 `size`，形成环环相扣的哈希链。
+### 从入口定位镜像层
 
-```text
-/oci-bundle
-├── oci-layout                      # {"imageLayoutVersion":"1.0.0"}
-├── index.json                      # 入口清单，列出各镜像 manifest 摘要
-└── blobs/
-    └── sha256/
-        ├── 8f7a...e12c              # manifest (application/vnd.oci.image.manifest.v1+json)
-        ├── 3b91...a044              # config json (环境变量、Entrypoint、LayerDiffID)
-        ├── 22c4...9f10              # 基础层 layer.tar.gz (跨镜像复用率最高)
-        └── d7e5...010b              # 业务增量层 layer.tar.gz (通常仅几十 MB)
-```
+`oci-layout` 声明布局版本，`index.json` 列出入口描述符。描述符里的 `mediaType` 说明对象类型，`digest` 标识内容，`size` 给出原始对象的字节数。三者承担不同的校验职责。
 
-OCI Layout 还天然兼容 `skopeo`、`containerd`、`podman`、`cri-o`，校验通过后直接导入或推到内网 Harbor 即可用。迁移后传输时间从 45 分钟缩到 2 分钟以内，元数据也能用纯文本查看，排障不必反复 `docker inspect`。
+以 SHA-256 为例，摘要冒号后面的十六进制字符串就是 `blobs/sha256/` 下的文件名。文件名只是期望值；只有重新读取文件并计算摘要，才能知道文件内容是否与名称相符。
 
-| 对比维度 | docker save 整包 | skopeo oci-archive | skopeo dir 目录缓存 | oci-archive --all 多架构 |
-| --- | --- | --- | --- | --- |
-| 存储结构 | 私有 tar 包 | OCI 规范 tar 归档 | 散落的 blobs 目录 | 含 manifest list 的 OCI 归档 |
-| 增量传输能力 | 差，每版全量重打 | 一般，每次重打 tar | 极佳，按 sha256 去重 | 一般，适合一次性交付 |
-| 多架构支持 | 旧版本受限 | 需显式指定架构 | 天然支持 | 完整保留多架构索引 |
-| 跨运行时导入 | 主要限 Docker | containerd/podman/Harbor | 需转换或直接推送 | containerd 可直接导入 |
-| 校验与排障体验 | 需解包核对 | 中等，整包校验 | 最方便，可逐文件核对 | 中等 |
+入口可以指向单个平台的镜像清单，也可以指向另一份镜像索引。后者通过 `manifests` 数组列出子项。到达镜像清单后才出现 `config` 和有序的 `layers` 数组。
 
-## 二、同步传输路径与多架构取舍
+假设两个平台共用一层静态资源。沿两个子清单分别向下查找，会遇到两次相同的摘要。传输清单只需记录一次该对象，但恢复时仍应保留两个清单中的引用以及各自的层顺序。
 
-确定 OCI 布局后，关键是选对 `skopeo` 传输路径。`skopeo copy` 在源格式与目标格式间流式搬运，不依赖本地 Docker 守护进程，在无特权 CI 容器、跳板机上都跑得很稳。
+层的顺序决定文件系统的叠加结果。上层可以覆盖下层文件，也可以用白化标记表示删除。把所有层按文件名排序后依次解压，既可能恢复错误的文件版本，也可能留下本应删除的路径。
 
-常用三类路径：直拉到本地 `dir:` 缓存、从缓存组装 `oci-archive:` 或 `docker-archive:` 交付包、向隔离区 Harbor 批量回推。前缀与校验参数混用容易丢凭据或清单。
+### 区分三种镜像摘要
 
-### 2.1 常用传输路径对比
+镜像清单中的层摘要针对存储字节。对于 gzip 压缩层，摘要覆盖压缩流；镜像配置里的 `rootfs.diff_ids` 则对应解压后的层 tar 字节流，不是对最终根文件系统计算的摘要。
 
-起初图省事直接 `skopeo copy docker://... docker-archive:app.tar`，虽避开了 `docker save` 的臃肿，每次仍要重拷基础层压缩包。
+假设对同一个 tar 流采用两组压缩参数，得到不同的 gzip 字节流。两份对象的 DiffID 相同，层摘要却不同。按 DiffID 复用旧压缩文件会导致新清单中的摘要校验失败。
 
-后来改为两步：先用 `skopeo copy --all` 同步到 `/data/oci-cache` 这个 `dir:` 仓库，再由脚本扫描缺失层组装交付包。私有仓库使用自签证书时必须配置 `--src-cert-dir` 与 `--src-tls-verify=true`，禁止关闭 TLS 校验。
+另一个容易混淆的值是根目录 `index.json` 的摘要。该文件可能包含本地引用名称，并不等同于仓库中多架构索引的摘要。核对仓库身份时，应读取选定入口描述符的摘要。
 
-### 2.2 多架构镜像的取舍
+## 二、按目标平台准备完整镜像
 
-多架构镜像是典型两难：客户既有 x86 集群，又有 30% ARM 边缘节点，`--all` 能统一用包，但体积从 1.2GB 涨到 2.6GB；只拉单架构包小，漏同步的节点却拉不起镜像。
+### 固定源端镜像版本
 
-实战建议：MySQL、Redis、Nginx 等基础中间件统一走 `--all` 保留完整索引；明确分集群部署的业务微服务按平台用 `--override-arch` 拉单架构，避免每次白搬几百兆无用层。
+示例使用 Linux、Bash、GNU coreutils、GNU tar、jq 和支持多架构复制的 Skopeo。源端与接收端分别使用独立工作目录。示例域名代表已配置访问凭据和受信任证书的私有仓库。
+
+假设源仓库的 `r2` 指向 OCI 镜像索引，仅包含 `linux/amd64`、`linux/arm64` 两个可运行的镜像。先从已核准的发布记录取得完整索引摘要，赋给环境变量 `ROOT_DIGEST`，避免复制期间标签发生漂移。
 
 ```bash
-# 1. 配置私有 CA，禁止明文关闭校验
-mkdir -p /etc/containers/certs.d/registry.corp.local
-cp corp-ca.crt /etc/containers/certs.d/registry.corp.local/ca.crt
-
-# 2. 全架构同步到 dir 缓存
-skopeo copy --all --preserve-digests \
-  --src-cert-dir /etc/containers/certs.d/registry.corp.local \
-  docker://registry.corp.local/base/redis:7.2.4 \
-  dir:/data/oci-cache/redis-7.2.4
-
-# 3. 单架构同步与导出归档
-skopeo copy --override-os linux --override-arch amd64 \
-  docker://registry.corp.local/app/order:2026.12 \
-  dir:/data/oci-cache/order-202612-amd64
-skopeo copy dir:/data/oci-cache/redis-7.2.4 \
-  oci-archive:/tmp/dist/redis-7.2.4-oci.tar
+set -euo pipefail
+repo=registry.example.org/prod/order
+: "${ROOT_DIGEST:?missing approved index digest}"
+[[ $ROOT_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+src="docker://$repo@$ROOT_DIGEST"
+mkdir r2
+skopeo copy --all --preserve-digests "$src" oci:r2:order
+jq -e --arg d "$ROOT_DIGEST" '
+  (.manifests | length) == 1 and
+  .manifests[0].digest == $d and
+  .manifests[0].annotations["org.opencontainers.image.ref.name"] == "order"
+' r2/index.json
 ```
 
-| 同步模式 | 典型体积增幅 | 离线节点兼容性 | 适用场景 | 注意事项 |
-| --- | --- | --- | --- | --- |
-| 默认单架构 amd64 | 1.0x 基准 | 仅 x86 节点 | 单一集群、非混合架构 | ARM 节点导入会报架构不匹配 |
-| `--override-arch arm64` | 与 amd64 相当 | 仅 ARM 节点 | 信创与边缘 ARM 集群 | 需提前确认基础镜像有 arm64 版本 |
-| `--all` 全多架构 | 约 1.8x～2.4x | x86 与 ARM 通用 | 基础中间件、通用基础镜像 | 需同步校验所有子 manifest 完整 |
-| 按 Tag 拆模式直拉 | 显著变小但管理分散 | 按目标环境确定 | 大规模业务服务按域拆分 | 需维护平台与版本标签映射表 |
+`order` 是本地布局中的引用名称，`r2` 是本次使用的新目录。目录创建失败时停止复制，可以防止历史版本留下的无关对象混入本次库存。首次准备 `r1` 时使用相同流程和对应的旧版摘要。
 
-## 三、增量同步与分层去重机制
+`--preserve-digests` 要求复制过程保留摘要。若源清单需要转换格式或层需要重新压缩，命令可能失败。允许转换时应将输出视为新的交付物，重新确定目标摘要并核准其与源版本的对应关系。
 
-很多人把 `skopeo` 的断点续传当增量，其实那只是传输重试。真正把交付量从 28GB 压到 190MB 的关键，是只打包相对基线版本新增的 sha256 blob。
+源站使用私有证书颁发机构时，信任目录应与实际访问的主机名和端口匹配。读取源仓库和写入内网仓库可能使用不同的证书链，配置源端证书不会自动解决目标端信任问题。
 
-原理很简单：manifest 列出了全部 layer digest。若上一版基线已包含 97% 的 blob，两次发布之间只需找出差集，连同新的 `index.json` 和 manifest 打进增量 tar 包。
+### 确定平台覆盖范围
 
-### 3.1 内容寻址的去重原理
+`--all` 复制源列表及其关联镜像，不会为缺失的架构生成新镜像。只需要单平台时，可在 `copy` 子命令之前指定全局平台参数。
 
-OCI 层能跨镜像去重，是因为每层都按内容算摘要。Redis 和订单服务若都基于同一个 `debian:bookworm-slim`，那层 74MB 的 base layer 在缓存里只存一份。
+例如，仅导出 ARM64 镜像时，可在独立目录执行 `skopeo --override-os linux --override-arch arm64 copy "$src" oci:arm-only:order`。该目录不参与后续双平台差集计算。
 
-要注意两种摘要不同：manifest 里的 `diff_ids` 是未压缩层 tar 的哈希，`blobs/sha256/` 文件名则是压缩后（gzip/zstd）的哈希。增量比对必须以实际落盘名为准，不能只看 `docker history`。
+单平台复制选中的是子清单，因此输出摘要通常不同于源索引摘要。若发布单只记录了父索引，仍须从该索引查出选中子项的摘要，才能判断复制结果是否对应指定平台。
 
-### 3.2 增量包构建脚本设计
+平台选择还可能涉及 `variant`、操作系统版本或特定功能。同一架构存在多个变体时，只比较架构名称可能匹配多个候选项。验收条件应明确目标变体以及缺省值的处理方式。
 
-CI 侧维护 `release-baseline.json`，记录已送进隔离区的全部 blob 摘要。每次发布前脚本遍历本轮镜像目录，找出缺失 blob 生成增量 tar 包，并把新摘要写回基线清单，全程幂等。
+多架构索引还可能包含证明材料。标为 `unknown/unknown` 的条目不能直接计入可运行平台数量。本文示例限定为普通镜像；包含附加制品时，需要另行定义允许的类型及其验证规则。
 
-```python
-# delta_pack.py: 打新增 blob
-import json, pathlib, tarfile
+附加签名也可能通过仓库的反向引用机制关联到镜像，而不是从索引向下可达。复制全部平台不表示这些签名已经随镜像迁移。离线验证所需的证明材料应单独列入交付清单。
 
-def build(cache, pkgs, base, out):
-    old = set(json.loads(pathlib.Path(base).read_text())["blobs"])
-    root, picked = pathlib.Path(cache), {}
-    for pkg in pkgs:
-        for b in (root / pkg / "blobs" / "sha256").iterdir():
-            if "sha256:" + b.name not in old:
-                picked[b.name] = b
-    with tarfile.open(out, "w") as tf:
-        for n, p in sorted(picked.items()):
-            tf.add(p, arcname="blobs/sha256/" + n)
-        mp = pathlib.Path(out + ".meta")
-        mp.write_text(json.dumps({"blobs": sorted(picked)}))
-        tf.add(mp, arcname="meta.json")
-        mp.unlink()
-if __name__ == "__main__":
-    build("/data/oci-cache", ["order-202612"], "/data/base.json", "/tmp/d.tar")
-```
+## 三、计算可复现的增量对象集合
 
-落地时还可设体积阈值：单次增量超过 2GB 通常意味着基础层整体升级，应拆成带版本号的大修包，避免撞上摆渡网关 4GB 单文件上限。
+### 基线以接收端为准
 
-| 基线管理策略 | 增量体积 | 回放复杂度 | 典型适用场景 |
+设新版入口能访问的全部对象摘要组成集合 `T`，接收端确认可用的对象组成集合 `B`。需要传输的对象集合为 `T − B`。两个根文件不在这个差集里，每次交付均附带新版原件。
+
+若源端已经生成了 `r1`，但隔离区尚未接收成功，则不能直接用源端目录代替 `B`。单向通道无法返回实时库存时，可以预先约定固定基线，并在接收端保留该基线直至依赖它的版本全部退出使用。
+
+| 基线方案 | 构建差集的依据 | 从空目录恢复新版所需材料 | 适用限制 |
 | --- | --- | --- | --- |
-| 固定季度全量基线 + 月度增量 | 150MB～400MB | 低，按顺序叠加 | 常规月更产线 |
-| 滚动双基线（保留最近两版） | 80MB～250MB | 中，需带基线元数据 | 敏捷双周发版 |
-| 全历史只增不复置 | 20MB～100MB | 高，依赖链长易缺块 | 不宜用于跨年隔离区 |
-| 按靶机实存摘要动态下发 | 最小 | 中，需节点上报盘点 | 上百节点异构集群 |
+| 无基线 | 空集合 | 新版完整布局 | 初次部署或库存不可确认 |
+| 固定基线 | 同一份已核验快照 | 固定基线和目标版本差集 | 后续差集可能反复携带相同对象 |
+| 逐版基线 | 上一版完整对象集 | 初始快照和必要的中间增量 | 任一中间版本缺失都需检查依赖 |
+| 按站点盘点 | 指定站点的有效库存 | 该站点库存和专用差集 | 不能假定其他站点具有相同内容 |
 
-## 四、离线校验链与完整性验证
+例如，初始版本只包含对象 A，第二版需要 A、B，第三版需要 B、C。以第二版为基线时，第三版差集只有 C。直接应用到初始版本会缺少 B，即使第三版差集自身的校验完全通过。
 
-离线交付最怕的不是慢，而是坏包进生产。介质经多次拷贝、网闸转存，一个字节翻转就会让导入中断。`md5sum` 只能防传输损坏，防不了漏拷子 manifest 或人为替换恶意层。
+若第三版改为相对初始版本计算，则差集是 B、C，不需要经过第二版。选择哪一种方案，取决于各站点能否保证安装顺序，以及中间版本是否还可取得。
 
-我们搭了四层校验链：整包 sha256、OCI 逐文件内容与文件名一致性、manifest 引用闭合、发布签名。任一层不过脚本立即退出，绝不执行 `ctr images import`。
+### 按对象字节数估算体积
 
-### 4.1 摘要文件与目录校验
+假设新版包含一个已存在的 480 MiB 基础层、两个分别为 12 MiB 和 8 MiB 的新应用层，另有合计 16 KiB 的新索引、清单和配置对象。各项均按存储字节计量，基础层只计一次。
 
-最外层随包附带 `bundle.sha256`，落地先 `sha256sum -c` 核对整包；解包后进入 OCI 校验，核心规则是 `blobs/sha256/<hex>` 文件名必须与文件真实 sha256 一致。
+全量对象共 `500 × 1024 + 16 = 512016 KiB`，差集共 `20 × 1024 + 16 = 20496 KiB`，占比约为 4.00%。这只是给定假设下的对象体积，不包含根文件、tar 填充、签名及传输协议开销。
 
-曾遇到拷贝工具丢了小层，目录看似完整，一读引用链才露馅。下面的校验器遍历所有 blob 并递归展开 `layers` 与 `config`，可在导入前拦截缺块与篡改。
+若基础层也重新压缩并产生新摘要，而基线没有相同字节的对象，则差集会增加 480 MiB。即使应用源代码只调整一行，传输量仍可能接近全量。判断原因应先按大小排列新增层，再追溯构建步骤。
+
+多服务发布也应先对摘要取并集，再汇总字节数。按服务逐项相加会重复计算共享层；只看命中的对象数量则会高估大量小配置文件带来的节省。
+
+### 生成差集归档
+
+以下命令假设 `r1` 和 `r2` 都是已验证的独立布局，只有 SHA-256 普通文件，且无不可达对象。`r1` 与接收端约定的基线一致。两个目录从生成库存起保持只读，直至归档完成。
+
+```bash
+set -euo pipefail
+export LC_ALL=C
+for v in r1 r2; do
+  (cd "$v" && find blobs/sha256 -type f -printf '%p\n' | sort -u) > "$v.list"
+done
+comm -13 r1.list r2.list > added.list
+printf '%s\n' oci-layout index.json > members.list
+cat added.list >> members.list
+tar -C r2 --no-recursion --verbatim-files-from -cf delta.tar -T members.list
+wc -l added.list
+wc -c < delta.tar
+```
+
+`comm` 要求输入采用相同排序规则。第一列是旧版独有路径，第二列是新版独有路径，第三列是共同路径。`-13` 隐藏第一、三列，输出可直接交给 tar 的相对路径。
+
+清单按行存储的前提是路径经过约束，只含固定目录前缀和十六进制摘要。对于可写的任意目录，单纯扫描普通文件无法证明名称合法，也不能证明同名文件的内容相同。
+
+若使用长期累积的缓存，目录可能包含已删除标签的旧清单。此时应从选定入口遍历引用并输出可达路径，替换示例中的目录扫描。否则归档虽然可能可用，却会把无关对象一并送入隔离区。
+
+即使 `added.list` 为空，也不能据此判断版本完全相同。例如，本地引用名称发生变化而目标描述符未变，差异只存在于入口文件。接收端仍须按新版入口解析名称。
+
+## 四、建立离线校验与恢复流程
+
+### 绑定版本与包内容
+
+同一介质上的 tar 和校验值可以同时被替换。摘要用于判断内容是否与给定值一致，发布者身份则由预先受信任的签名密钥确认。签名对象还应包含基线和目标版本，以免合法旧包被误用于新任务。
+
+示例采用 GnuPG 分离签名。发送端的 `SIGNER` 指向获准签名的密钥，`BASE_DIGEST` 为已核准的旧版入口摘要。发布记录使用固定字段，归档名称固定为 `delta.tar`，避免从外部记录读取任意文件路径。
+
+```bash
+: "${SIGNER:?}" "${BASE_DIGEST:?}"
+jq -n --arg base "$BASE_DIGEST" --arg target "$ROOT_DIGEST" \
+  --arg hash "$(sha256sum delta.tar | cut -d' ' -f1)" \
+  '{release:"r2", image:"prod/order", base:$base, target:$target,
+    platforms:["linux/amd64","linux/arm64"], tar_sha256:$hash}' > release.json
+gpg --local-user "$SIGNER" --detach-sign --output release.sig release.json
+```
+
+介质只需携带归档、发布记录和分离签名。接收端的专用公钥环通过独立渠道配置，仅含允许签发该类镜像的公钥。密钥轮换或撤销后，离线节点需要同步更新信任材料。
+
+接收端从独立审批记录设置 `ROOT_DIGEST` 和 `BASE_DIGEST`，而不是从待检文件中提取预期值。下例还要求只读基线 `r1` 的唯一入口与发布记录相符。
+
+```bash
+set -euo pipefail
+gpgv --keyring /etc/offline/release.gpg release.sig release.json
+jq -e --arg b "${BASE_DIGEST:?}" --arg t "${ROOT_DIGEST:?}" '
+  .release == "r2" and .image == "prod/order" and
+  .base == $b and .target == $t and
+  .platforms == ["linux/amd64","linux/arm64"] and
+  (.tar_sha256 | test("^[0-9a-f]{64}$"))' release.json
+jq -e --arg b "$BASE_DIGEST" '
+  (.manifests | length) == 1 and .manifests[0].digest == $b' r1/index.json
+printf '%s  delta.tar\n' "$(jq -r .tar_sha256 release.json)" | sha256sum -c -
+```
+
+基线入口正确并不代表所有旧层仍然存在。若介质空间不足导致旧对象被清理，入口文件可能完好无损，只有沿新清单查找实际文件时才会发现缺失。
+
+### 限制归档成员范围
+
+增量 tar 只允许两个根文件和规范的摘要路径。解包应使用非特权账户、独占空目录和有容量限制的文件系统。以下示例使用已更新安全补丁的 Python 3.12 或更高版本，并限定输入为未压缩 tar。
 
 ```python
-# verify_oci.py: 校验引用链
-import hashlib, json, pathlib, sys
+import re, tarfile, tempfile
+from pathlib import Path
 
-def digest(p):
+out = Path(tempfile.mkdtemp(dir="."))
+seen = set()
+with tarfile.open("delta.tar", "r:") as tf:
+    for item in tf:
+        n = item.name
+        valid = re.fullmatch(r"oci-layout|index\.json|blobs/sha256/[0-9a-f]{64}", n)
+        if not valid or not item.isfile() or n in seen:
+            raise ValueError(n)
+        seen.add(n)
+        tf.extract(item, out, filter="data")
+if not {"oci-layout", "index.json"} <= seen:
+    raise ValueError("missing layout metadata")
+print(out)
+```
+
+路径白名单拒绝绝对路径、父目录跳转和多余目录，普通文件检查拒绝软链接、硬链接和设备文件。若提取中途失败，暂存目录可能已含部分文件，应整体隔离，不能从该目录继续发布。
+
+示例只展示成员筛选，不限制对象数量和处理时间。接收端还应按介质容量设定成员总数、逻辑字节数和元数据大小上限。稀疏文件的逻辑长度可能远大于实际占用的归档空间。
+
+### 恢复缺失的对象
+
+将上一步输出的目录记为暂存根目录。恢复时从新版 `index.json` 出发，先查暂存目录，缺失时再从 `r1` 的相同相对路径复制。旧基线中的 `index.json` 和 `oci-layout` 不参与覆盖。
+
+与直接复制整个旧目录相比，按需恢复不会带入旧版独有的对象。对于很大的共享层，可以使用文件系统的写时复制功能。硬链接则意味着两个路径共享同一份文件内容，原地写入会破坏只读基线的假设。
+
+以下两个 Python 片段按顺序组成一个校验程序。参数依次为暂存目录、基线目录和已核准的目标摘要。程序假设根目录及基线不含链接，校验期间没有其他写入者，只处理示例约定的 OCI 类型。
+
+```python
+import hashlib, json, re, shutil, sys
+from pathlib import Path
+
+root, base = map(Path, sys.argv[1:3])
+def read(p):
+    return json.loads(p.read_bytes())
+
+def fetch(d):
+    key = d["digest"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", key):
+        raise ValueError(key)
+    rel = Path("blobs/sha256") / key[7:]
+    p = root / rel
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(base / rel, p)
+    if p.stat().st_size != d["size"]:
+        raise ValueError((key, "size"))
     with p.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-def check(root, d):
-    alg, val = d["digest"].split(":", 1)
-    p = root / "blobs" / alg / val
-    if not p.is_file() or digest(p) != val:
-        raise RuntimeError(d["digest"])
-    mt = d.get("mediaType", "")
-    if "manifest" in mt or "index" in mt:
-        doc = json.loads(p.read_text())
-        items = [doc["config"], *doc.get("layers", []), *doc.get("manifests", [])]
-        for x in items:
-            check(root, x)
-
-def run(root):
-    for m in json.loads((root / "index.json").read_text())["manifests"]:
-        check(root, m)
-
-if __name__ == "__main__":
-    run(pathlib.Path(sys.argv[1]))
+        if hashlib.file_digest(f, "sha256").hexdigest() != key[7:]:
+            raise ValueError((key, "digest"))
+    return p
 ```
 
-### 4.2 签名与结构双核验
+文件长度检查能快速识别截断，无法区分相同长度的不同内容。摘要计算使用二进制流，避免整层读入内存。对于清单和配置也应先验证原始字节，再解析 JSON，不能先格式化再计算摘要。
 
-以上校验器还有两个值得注意的地方：第一，校验前必须确认 `oci-layout` 里的版本声明合法，避免有人把普通压缩包改个目录名滥竽充数；第二，递归检查时要同时覆盖单镜像 manifest 和多架构 index，只要任意一层引用缺失，就立即抛错终止，绝不能带着隐患进入导入环节。此外，脚本最好以只读方式运行，并把校验结果和耗时一并写入发布日志，方便事后审计。每次校验完成后，还应把校验摘要与二进制包一同归档，后续复盘时能快速定位是哪一次摆渡出的问题。
+```python
+prefix = "application/vnd.oci.image."
+def walk(d):
+    p = fetch(d)
+    kind = d["mediaType"]
+    if kind == prefix + "index.v1+json":
+        children = read(p)["manifests"]
+        if not children:
+            raise ValueError("empty index")
+        for child in children:
+            walk(child)
+    elif kind == prefix + "manifest.v1+json":
+        m = read(p)
+        fetch(m["config"])
+        for layer in m["layers"]:
+            fetch(layer)
+    else:
+        raise ValueError(kind)
 
-如果客户合规要求更严，可用 `cosign` 对 tar 做分离签名，或 GPG 签清单，公钥提前放到校验节点。
+if read(root / "oci-layout")["imageLayoutVersion"] != "1.0.0":
+    raise ValueError("layout version")
+entry, = read(root / "index.json")["manifests"]
+if entry["digest"] != sys.argv[3]:
+    raise ValueError("unexpected root")
+walk(entry)
+```
 
-还建议用 `skopeo inspect --raw` 确认 mediaType 为 `application/vnd.oci.image.index.v1+json` 且包含预期架构，避免运行时解析失败。
+这段程序校验入口身份和向下引用的字节完整性，不是完整的 OCI 规范验证器。它不解压文件系统层，也不检查未被引用的额外文件。发布前还需核对引用名称、配置类型、允许的压缩格式及实际平台。
+
+大规模镜像集合可能反复引用同一层。只读条件下可按摘要缓存已验证的长度，后续引用仍须比较声明长度。对于嵌套索引，还应限制最大深度和访问次数，避免重复遍历占用过多资源。
+
+## 五、从完整布局分发到目标运行时
+
+### 核对实际平台集合
+
+假设恢复目录的路径已写入变量 `WORK`。示例要求唯一入口名为 `order`，其下恰有两个直接指向镜像清单的平台描述符。排序后比较完整数组，可以发现缺项、重复项和多余平台。
 
 ```bash
-# 离线校验标准流水线（写进部署脚本，任一步失败立即终止）
 set -euo pipefail
-PKG="/srv/offline/delta-202612.tar"
-
-# 1. 整包 sha256 校验
-( cd "$(dirname "$PKG")" && sha256sum -c delta-202612.tar.sha256 )
-
-# 2. 验证 OCI 根签名（可选，需提前导入公钥）
-cosign verify-blob \
-  --key /etc/offline/cosign.pub \
-  --signature "${PKG}.sig" \
-  "$PKG"
-
-# 3. 解包到临时目录并做全链哈希闭合核验
-WORK=$(mktemp -d)
-tar -xf "$PKG" -C "$WORK"
-python3 /opt/oci-tools/verify_oci.py "$WORK"
-
-# 4. 原始 manifest 结构核验
-skopeo inspect --raw "oci:$WORK" | jq '.manifests[].platform'
+: "${WORK:?}"
+jq -e '.manifests[0].annotations["org.opencontainers.image.ref.name"]
+  == "order"' "$WORK/index.json"
+skopeo inspect --raw "oci:$WORK:order" | jq -e '
+  .mediaType == "application/vnd.oci.image.index.v1+json" and
+  all(.manifests[]; .mediaType == "application/vnd.oci.image.manifest.v1+json") and
+  ([.manifests[].platform | .os + "/" + .architecture] | sort)
+    == ["linux/amd64","linux/arm64"]'
 ```
 
-| 校验层级 | 检出问题类型 | 校验耗时（2GB 包） | 失败处理方式 |
-| --- | --- | --- | --- |
-| 整包 sha256 | 传输截断、磁盘坏块 | 约 4～6 秒 | 阻断解包，重新摆渡 |
-| blob 文件名一致性 | 单文件篡改、落盘损坏 | 约 5～8 秒 | 丢弃损坏层并定位来源 |
-| manifest 引用闭合 | 漏拷子层、缺 config | 约 1～2 秒 | 拒绝导入并告警 |
-| cosign/GPG 签名 | 非法包伪造、内部替换 | 约 1 秒 | 阻断发布并人工审计 |
+这项检查只读取平台声明。进一步核对时，按各子清单的 `config.digest` 打开配置对象，将其中的 `os`、`architecture` 与父索引逐项比较。声明冲突时应停止导入，检查镜像构建和索引组装过程。
 
-## 五、目标运行时导入与兼容适配
+配置也不能证明应用二进制的指令集正确。例如，构建阶段固定输出 amd64 程序，却把同一程序复制到两个平台的运行镜像中，索引和配置仍可能通过检查。因此还需在对应架构上执行启动测试。
 
-校验通过只是拿到通行证。隔离区引擎并不一致：老机房用 Docker 20.10/24，新集群用 containerd 1.6/1.7，边缘盒子只装 Podman，同一个 `oci-archive` 直接丢过去大概率翻车。
+### 选择镜像导入路径
 
-我曾用 `skopeo copy` 生成标准 `oci-archive`，老机器执行 `docker load -i` 报 `invalid tar header`，因为 Docker 20.10 只认私有 `docker-archive` 结构。
+| 接收目标 | 交付操作 | 验证重点 |
+| --- | --- | --- |
+| 内网 Harbor | 通过 `docker://` 推送恢复后的完整引用 | 目标索引摘要、子清单和拉取权限 |
+| Docker Engine | 按平台生成 `docker-archive:` 后执行 `docker load` | 本地标签、架构、入口命令 |
+| containerd | 导入完整 OCI 归档，选择实际使用的命名空间 | 镜像引用是否与工作负载一致 |
+| Podman | 加载受支持的归档或复制到本地镜像存储 | 导入账户与运行账户的存储是否一致 |
 
-### 5.1 运行时导入兼容矩阵
-
-分环境处理：Docker 节点额外产出 `docker-archive` 或用 `skopeo copy oci-archive:... docker-daemon:...` 导入；containerd 节点直接 `ctr -n k8s.io images import` 最省事。
-
-注意命名空间：kubelet 查的是 `k8s.io`，若 `ctr images import` 漏了 `-n`，镜像会进 `default`，Pod 会一直卡在 `ImagePullBackOff`。
-
-| 运行时版本 | 支持 OCI Archive | 支持 Docker Archive | zstd 压缩层支持 | 推荐导入方式 |
-| --- | --- | --- | --- | --- |
-| Docker Engine 20.10 | 不支持 | 支持 | 不支持 | 用 `docker-archive` 或 `docker load` |
-| Docker Engine 24+ | 支持 | 支持 | 支持（24+） | OCI 或 docker-archive 均可 |
-| containerd 1.6+ | 原生支持 | 支持 | 支持 1.5+ | `ctr -n k8s.io images import` |
-| Podman 4.x+ | 原生支持 | 支持 | 原生支持 | `podman load` 或 `skopeo copy` |
-| Harbor 2.x 仓库 | 支持 OCI 推送 | 支持 | 支持 | `skopeo copy oci:... docker://` |
-
-### 5.2 压缩算法与权限坑
-
-另一个隐蔽问题是 zstd 压缩层（`application/vnd.oci.image.layer.v1.tar+zstd`），Docker 24 以前不认这个 mediaType，一启动就解压失败。离线产线统一在 CI 构建 gzip 层。
-
-权限也常见：非 root 构建会留下 UID 1000 或 65534 属主，开启 `rootless` 或 `--userns-remap` 时可能报 `permission denied`，统一 `chmod 0644` 并保持目录可读。对于多租户隔离区，建议在导入后用只读挂载校验一遍文件权限，确认运行用户对二进制层与配置目录都有最小可读权限，避免上线后才暴露权限问题。
-
-```dockerfile
-# 离线交付友好的多阶段构建：固定基础摘要、仅保留运行薄层
-FROM registry.corp.local/base/debian:12@sha256:4b2f0c9d7e11 as builder
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -ldflags="-s -w" -o /out/order-svc ./cmd/order
-
-FROM registry.corp.local/base/debian:12@sha256:4b2f0c9d7e11
-COPY --from=builder /out/order-svc /usr/local/bin/order-svc
-USER 10001:10001
-EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/order-svc"]
-```
-
-这个 Dockerfile 有两个优化点：用 `@sha256:` 钉死基础镜像摘要，防止上游重打 Tag 导致基础层变化；两阶段复用同一基础镜像，产物只增加十几兆二进制层，离线增量长期维持在 20MB 左右。
-
-## 六、仓库中转与批量分发编排
-
-隔离区扩大到 36 台节点、12 个机柜后，逐台拷 U 盘不现实。我们改为中心辐射：摆渡机校验并合并增量包，推入隔离区唯一 Harbor，节点统一从内网域名拉取。
-
-并发也要控：所有节点同时拉取会打满 Harbor 出口带宽，导致容器启动超时。我们限流 200MB/s 并按机柜滚动执行。
-
-### 6.1 批量目录推送到仓库
-
-批量推送到 Harbor 比直接用 `skopeo sync` 更可控，因为递归扫目录容易带上临时残留文件，失败回滚粒度也粗。我们写了批量脚本，先校验摘要再逐个推送并记录回执。
+内网仓库可以保留多平台入口，而为 Docker 节点生成的单平台归档需要显式指定架构。下面两条路径相互独立，后者假设目标节点使用 Linux amd64，且支持归档内的层格式。
 
 ```bash
-#!/usr/bin/env bash
-# 批量推送 OCI 目录到内网 Harbor
-set -euo pipefail
-CACHE="/srv/oci-cache"
-HARBOR="harbor.intra.corp.local"
-MANIFEST="$CACHE/push-list.txt"
+dst=harbor.example.org/prod/order:r2
+skopeo copy --all --preserve-digests "oci:$WORK:order" "docker://$dst"
+skopeo inspect --raw "docker://$dst" > remote-index.json
+test "sha256:$(sha256sum remote-index.json | cut -d' ' -f1)" = "$ROOT_DIGEST"
 
-while IFS="|" read -r src name tag; do
-  [[ -z "$src" ]] && continue
-  echo "[PUSH] ${src} -> ${HARBOR}/prod/${name}:${tag}"
-  skopeo copy --retry-times 3 \
-    --dest-cert-dir /etc/containers/certs.d/${HARBOR} \
-    "dir:${CACHE}/${src}" "docker://${HARBOR}/prod/${name}:${tag}"
-  skopeo inspect "docker://${HARBOR}/prod/${name}:${tag}" \
-    --format '{{.Digest}}' >> "$CACHE/digests.log"
-done < "$MANIFEST"
+skopeo --override-os linux --override-arch amd64 copy \
+  "oci:$WORK:order" "docker-archive:order-amd64.tar:$dst"
+docker load -i order-amd64.tar
+docker image inspect "$dst" --format '{{.Os}}/{{.Architecture}}'
 ```
 
-### 6.2 分发清单与回滚点
+仓库回读比较的是原始索引字节，而不是经 jq 重新序列化后的文本。若目标仓库对清单进行转换，回读摘要可能变化。此时应明确转换发生在哪一步，不能直接用新的摘要替换审批记录。
 
-回滚要简单，必须保留上一版 Tag 与 manifest 摘要，不能直接覆盖同一 Tag。我们每次打双标签：不可变标签 `20261228-a91f3c` 加浮动标签 `prod-latest`，K8s Deployment 推荐直接用不可变标签或摘要。
+`docker image inspect` 返回的镜像 ID 与仓库索引摘要含义不同。单平台归档可能改变清单表示，验收应记录目标标签、配置摘要和选中的平台，而非要求本地镜像 ID 等于多架构索引摘要。
 
-推送失败靠 `--retry-times 3` 重试，仍失败就记清单跳过，下一轮只补缺失部分。过去半年 48 次发版仅触发 3 次局部补推，未发生旧层误覆盖。
+使用 containerd 时，可先用 `oci-archive:` 输出完整归档，再按目标版本支持的参数运行 `ctr -n k8s.io images import`。需要保留全部平台时，导出和导入两端都需明确多平台选项。
 
-对于跨机房的备件分发，我们还给每个机柜准备了一份只读校验镜像，定期抽样比对摘要，避免介质静默损坏长期潜伏。
+Kubernetes 节点还需要通过 `crictl images` 核实实际 CRI 端点看到的镜像名。即使本地已有镜像，`imagePullPolicy: Always` 仍会触发拉取流程；完全断网的预装方案应单独验证拉取策略。
 
-| 分发拓扑方案 | 适用节点规模 | 带宽放大倍数 | 运维复杂度 | 离线环境推荐度 |
-| --- | --- | --- | --- | --- |
-| U 盘逐台拷贝导入 | 1～5 台 | 1x | 最低 | 仅限极小型或应急场景 |
-| 单向摆渡 + 本地 tar 分发 | 6～20 台 | N 倍（等于节点数） | 低 | 小规模临时过渡可用 |
-| 内网 Harbor 中心仓库 | 20～500 台 | 1x 入库 + 集群拉取 | 中，需配证书与权限 | 推荐，最主流稳定方案 |
-| Harbor + 机柜级缓存节点 | 500 台以上 | 接近 1x，省跨机柜带宽 | 高，需多级容量规划 | 超大规模多机房必备 |
+### 区分压缩与权限问题
 
-## 七、六个高频坑与排障实录
+归档文件可以正常读取，不表示运行时能解压其中的每一种层。外层 tar 的压缩方式与清单声明的层压缩方式彼此独立。重新压缩外层归档不会把内部 zstd 层转换成 gzip 层。
 
-前后踩了这么多坑，最值得总结出来的六条基本覆盖了 90% 的离线容器交付故障。前两条都是「看着像成功、实则埋雷」的假阳性问题，真到生产扩容时才爆出来。
+当目标只接受 gzip 时，应在构建或受控转换阶段生成兼容层。层摘要变化会传递到清单和父索引，依赖旧摘要的签名及差集也要重新生成。仅修改媒体类型字段不能改变压缩字节。
 
-第一条，把 `oci-archive` 当增量包反复重打全量，tar 依然包含所有历史层。第二条，只比较顶层镜像 Digest，忽略多架构子 manifest 缺块，漏了 arm64 config 时 x86 正常、ARM 节点才报 `no match for platform`。
+宿主机读取归档的权限与容器进程执行程序的权限也应分开检查。前者取决于归档路径和导入账户，后者取决于镜像内的执行位、目录搜索权限、运行用户以及挂载策略。
 
-| 序号 | 高频坑场景 | 典型报错或现象 | 根因 | 规避措施 |
-| --- | --- | --- | --- | --- |
-| 1 | 增量包体积和全量几乎一样 | tar 毫无缩减 | 每版重打 `oci-archive` 未做 blob 差集 | 按 sha256 集合构建增量，不重复打包存量层 |
-| 2 | 多架构镜像在 ARM 节点失败 | `no match for platform` | 仅同步了 x86 manifest 漏了索引子项 | 全量 `--all` 并校验全部子 manifest |
-| 3 | 导入报 digest mismatch | `blob missing or corrupted` | 拷贝中断或并发写入留下半截 blob | 落盘先写临时文件再原子 rename |
-| 4 | 老 Docker 导入 OCI 包报错 | `invalid tar header` | Docker 20.10 不识别 OCI Layout | 老环境转 `docker-archive` 交付 |
-| 5 | K8s Pod 一直 ImagePullBackOff | 镜像明明导入了却找不到 | `ctr import` 未加 `-n k8s.io` | 显式指定命名空间并核对镜像名 |
-| 6 | Harbor 报证书或权限拒绝 | `x509: certificate signed by unknown authority` | 私有 CA 未放入 `certs.d` 目录 | 正确部署 CA 目录，杜绝关闭 TLS 校验 |
+例如，程序以用户 `10001` 启动，文件模式为 `0644`，即使程序归该用户所有，也没有执行位。修复位置是构建产物或镜像内的复制步骤，而不是宿主机上保存镜像层的摘要文件。
 
-第三条在并发同步时高发：两个 Job 同时写同一基础层，其中一个被 OOM kill 就会留下半成品。后来统一先写 `.tmp`，算完哈希再原子改名。
+## 六、验证分发成本与回滚条件
 
-第四条是老 Docker 兼容；第五条是 containerd 命名空间，可用 `crictl images` 核对；第六条是 TLS 证书，绝不能关校验。此外 Harbor GC 后短时间内可能报层 404，批量推送要避开 GC 窗口。
+### 分开计算两段流量
 
-## 八、上线前检查清单与验收
+跨隔离边界的流量取决于基线差集，内网仓库的出口流量取决于各节点缺失的对象。两段链路使用不同的库存，不能把差集大小直接当成每个节点的下载量。
 
-这套方案在老客户稳定跑了两个季度：14 个服务升级包从 28GB 降到 190MB，摆渡耗时从 45 分钟压到 2 分 40 秒，导入失败率降为 0。每次发布前按检查清单逐条勾选，避免临时加塞镜像打乱索引。
+假设十台同架构节点都要获取一个 12 MiB 新层，其中三台还缺少 480 MiB 的基础层。忽略元数据、协议和重试，且节点间没有共享缓存，则仓库需要发送 `10 × 12 + 3 × 480 = 1560 MiB`。
 
-除了技术验收，我们还会把每批交付包的关键指标归档到只读台账，记录包体大小、摆渡耗时、节点导入结果与回滚演练情况。只要某个版本的回滚步骤没在演练环境跑通，哪怕校验通过也不允许放行。
+若仓库可用于本次分发的总吞吐量恒定为 60 MiB/s，传完这些层的理论时间下限为 26 秒。增加并发不会降低这个由总字节数决定的下限，实际完成时间还受解压、写盘和节点调度影响。
 
-验收指标定得很硬：全量校验 100% 通过；增量包不超过全量包 15%；单节点导入 6 个镜像小于 45 秒；回滚不产生重复层；归档保留版本与签名元数据，一分钟内可追溯提交号。
+评估分批策略时，可将缺少基础层的节点分散到不同批次。仅按机器数量平均分组，可能使某一批次集中下载大层，而其他批次只需拉取小应用层。
 
-下面 `release-manifest.json` 记录版本、架构、blob 数与签名摘要，摆渡校验脚本先读它再决定合并哪几份增量包。
+### 用故障注入验证边界
 
-```json
-{
-  "release": "2026.12.28-hotfix2",
-  "commit": "a91f3c7e",
-  "created_at": "2026-12-28T14:20:00+08:00",
-  "architectures": ["linux/amd64", "linux/arm64"],
-  "baseline_id": "2026.12.10-base",
-  "delta_blobs": 14,
-  "delta_bytes": 199229440,
-  "images": [
-    {
-      "name": "prod/order-svc",
-      "tag": "20261228-a91f3c7e",
-      "digest": "sha256:8f7a1c9b0e12d3a4567890abcdef1234567890abcdef1234567890abcdef1234"
-    }
-  ],
-  "bundle_sha256": "3c9f60b2b2a44d3e119d7a0b21c4e8f9a10b20c30d40e50f60718293a4b5c6d7",
-  "signature_alg": "cosign-ed25519"
-}
-```
+以下测试以独立的临时副本为对象，每次只改变一个条件。测试内层校验时从已经通过签名和整包检查的暂存副本开始，避免外层检查提前终止，导致内层逻辑没有被执行。
 
-| 上线前检查项 | 通过标准 | 校验方式 | 异常处置 |
-| --- | --- | --- | --- |
-| 镜像清单核对 | 服务名、Tag 与发布单一致 | 比对 `release-manifest.json` | 冻结发布并重拉清单 |
-| 多架构完整性 | x86/ARM 子清单及层齐全 | `skopeo inspect --raw` | 补拉 `--all` 重新打包 |
-| 增量层去重 | 新包仅含未入库 blobs | 运行 `build_delta_pack.py` 报告 | 重建增量包 |
-| 全链哈希校验 | 整包与 OCI 内部摘要一致 | `sha256sum -c` 与 `verify_oci.py` | 丢弃坏包重新摆渡 |
-| 签名验证 | cosign/GPG 校验通过 | 隔离区公钥核验 | 阻断导入并审计来源 |
-| 目标运行时适配 | 对应 OCI 或 docker-archive | 在预发靶机实际导入 | 转换归档格式再发 |
-| 回滚基线保留 | 上一版包与摘要仍在库中 | 检查基线归档目录 | 补留基线后放行 |
-| K8s 命名空间核对 | 导入后 `crictl images` 可见 | 节点执行快速检查 | 指定 `-n k8s.io` 重导 |
+| 假设操作 | 应出现的结果 | 可验证的边界 |
+| --- | --- | --- |
+| 将归档截短一个字节，保留原签名记录 | 归档摘要不符 | 即使截掉的是填充字节也能检出 |
+| 从暂存目录和测试基线同时移除某个配置对象 | 恢复时报告缺失路径 | 仅检查现有文件不足以发现漏项 |
+| 等长替换应用层中的一个字节 | 长度检查通过，摘要检查失败 | 文件大小不能证明内容正确 |
+| 使用合法的单平台布局执行双平台验收 | 平台集合不匹配 | 引用完整不代表满足部署要求 |
+| 将镜像导入独立测试命名空间 | 目标命名空间无对应引用 | 内容已落盘与镜像可见性不同 |
 
-除此之外，验收阶段还要关注异常路径本身是否可观测：每次拦截坏包或校验失败，都要记录具体缺失的摘要、目标节点和操作人。只有把失败原因沉淀成可检索的清单，下一次遇到同类故障时，团队才能在几分钟内确认是重传还是回滚，而不是靠记忆反复试错。
+缺失对象测试需要同时控制两个目录。只删除暂存目录中的共享层，而基线仍保留正确副本，预期结果应是恢复成功。这个对照可以区分正常复用和校验程序遗漏引用。
+
+若校验失败，记录首次失败的父清单摘要、对象路径、期望长度和实际长度。相同对象可能被多个平台引用，沿父清单反向查找可以确定受影响的镜像，避免重复传输无关层。
+
+### 确定版本切换时点
+
+归档到达、目录恢复、仓库推送和节点可运行是四个不同状态。只有接收端已保存可再次读取的完整对象集合，才具备成为下一次增量基线的条件。单纯收到归档不能证明该条件成立。
+
+批量分发时，每个镜像分别记录目标仓库引用和回读摘要。部分推送成功后保持旧部署不变，重试前核对已成功条目的远端内容。全部必需镜像通过检查后，再统一变更工作负载引用。
+
+回滚应使用保留的旧索引摘要，而不是期待浮动标签仍指向旧版。若内网仓库启用了垃圾回收，还需通过保留策略保护旧清单及其引用的层。只保存摘要字符串无法恢复已删除的内容。
+
+验证回滚时，使用没有镜像缓存的测试节点按旧摘要重新拉取，再检查启动命令、挂载和健康探针。已有节点上的缓存可能掩盖仓库缺层，冷启动测试能直接验证旧版本是否仍可独立取得。
+
+镜像回滚只恢复程序及其打包的文件系统，不会自动撤销数据库迁移或持久卷变更。若新版写入了旧程序无法识别的数据格式，版本切换前还需验证数据兼容性或准备独立的数据恢复方案。

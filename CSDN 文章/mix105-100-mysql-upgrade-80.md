@@ -1,339 +1,383 @@
 # MySQL 5.7 升级 8.0 避坑实战：认证插件、排序规则与回滚演练
 
-> 去年我们把核心交易库从 MySQL 5.7.36 升级到 8.0.36，实例数据量 2.8TB，晚高峰峰值 QPS 1.2 万，中间踩的坑比预期多了整整三倍。
-> 预演环境第一轮就翻车：老版 Python 驱动连不上、跨表关联报排序规则非法混合、业务脚本撞上 8.0 新增保留字，连复制切换都差点卡死主库。
-> 这篇完整记录我们的双通改造、字符集治理、GTID 切换步骤与真实回滚演练，希望能帮你在停机窗口前把风险提前拆干净。
+同一条订单查询在新库上可以正常执行，返回的订单却可能少了一笔。原因可能是订单号末尾带有空格，旧排序规则把两个字符串判为相等，新规则却区分尾空格。只检查连接和语法，无法发现这种差异。
 
-## 一、升级前的故障复盘与版本差异
+升级验收需要分别回答三个问题：应用能否重新建立连接，查询能否选出相同的业务记录，新库接收写入后发生异常时，哪份数据包含全部已提交订单？最后一个问题决定切换能否撤销。
 
-老库跑在 MySQL 5.7.36 已经三年多，主要业务是订单主表与资金流水表，单表最大 1.4 亿行。升级动因很朴素：5.7 即将停止官方支持，8.0 的不可见索引、降序索引和 Hash Join 对复杂报表提速明显。
+## 一、确定升级路径和写入边界
 
-我们第一次在预演环境直接原地升级，应用刚起 30 秒就迎来一波报错。三个报错同时出现：`Authentication plugin 'caching_sha2_password' cannot be loaded`、`Illegal mix of collations`、以及一条动态任务 SQL 语法报错。
+以下采用假设示例：源库为 MySQL 5.7.36，目标库为 MySQL 8.0.36，订单与流水均使用 InnoDB。版本组合用于说明跨版本迁移，不代表新部署的版本建议。部署前还需核对支持周期与补丁策略。
 
-### 1.1 预演环境翻车现场
+文中的库名、账号、样本行、主键区间和等待时限均为假设示例。查询结果按样本定义推导，不代表生产测量值。涉及建表和写入的实验限于隔离测试库，不在承接复制的候选库上执行。
 
-最让人冒冷汗的是认证问题。8.0 把默认认证插件从 `mysql_native_password` 改成了 `caching_sha2_password`，库里部分老服务用的是 5.7 时代的 Go 与 Python 驱动，启动时直接拒绝握手。
+### 先区分两种升级路径
 
-第二个问题是排序规则变了。新建库表默认带上 `utf8mb4_0900_ai_ci`，而老表还是 `utf8mb4_general_ci`，跨表 JOIN 或联合查询立刻触发排序规则冲突。
+原地升级会让新版服务处理旧数据目录，涉及系统表和数据字典的变更。升级后的目录不能交给旧版服务直接启动。恢复旧版需要独立保留的旧版备份及匹配的日志，恢复耗时应纳入停机预算。
 
-### 1.2 版本核心破坏性变化
+旁路升级保留源库，另建候选副本。候选库通过单向复制接收源库事务，验证阶段不承接独立业务写入。这样可以在切换前比较查询结果，也可以在检查失败时放弃候选库，不改变原有写入路径。
 
-我梳理了目标实例所有依赖点，把 8.0 的破坏性改动分成五类：认证插件变化、默认字符集与排序规则变化、保留字扩充、已移除的语法与系统表变更，以及复制与数据字典升级要求。
-
-提前把这些改动做成检查清单，比升级当天临时翻文档高效十倍。下面先看一眼完整的升级拓扑与回滚节点，再逐项拆解。
+下图采用旁路升级。分支条件是目标库是否已经产生独立提交，而不是路由变更后经过的时间。提交结果不明确时按可能已经提交处理。
 
 ```mermaid
-flowchart LR
-    A["MySQL 5.7 主库"] --> B["新建 8.0 从库 异步追平"]
-    B --> C["认证双通与 SQL 兼容检查"]
-    C --> D["预演切换 开启 GTID 强一致"]
-    D --> E{"灰度验证 15 分钟"}
-    E -- "指标正常" --> F["切写入口 保留 5.7 只读 24 小时"]
-    E -- "出现严重异常" --> G["Drain 8.0 写入并切回 5.7 主库"]
-    G --> H["按 binlog 位点做数据对账补齐"]
+flowchart TD
+    A["核验源库与恢复副本"] --> B["建立从 5.7 到 8.0 的单向复制"]
+    B --> C["隔离写入并采集源库事务集合"]
+    C --> D{"事务追平且业务核对通过？"}
+    D -->|否| E["保持候选库只读并恢复源库入口"]
+    D -->|是| F["停止复制并切换唯一写入口"]
+    F --> G{"异常时能否排除目标库独立提交？"}
+    G -->|能| H["封锁目标库后复核旧库并切回"]
+    G -->|不能| I["暂停写入并核实新增事务"]
+    I --> J["优先在新版恢复并按业务流水核对"]
 ```
 
-## 二、认证插件兼容性与双通改造
+### 建立可比较的基线
 
-遇到认证握手报错时，最省事的做法是上线前一刀切把 `default_authentication_plugin` 改回旧的 `mysql_native_password`。但这样等于放弃 8.0 的安全默认策略，而且一旦未来小版本收紧会再次埋雷。
+在源库记录服务版本、数据库定义、关键表定义、会话模式及应用实际使用的连接参数。同一台服务器上的不同连接池可能设置不同的时区和字符集，管理连接的输出不能代替业务连接的输出。
 
-我们最终采用“双轨过渡”：存量老应用账号暂时保留 `mysql_native_password`，新增账号和运维通道全部切到 `caching_sha2_password`，同时要求开启 TLS 连接。
+先用支持目标版本的 MySQL Shell 升级检查工具 `util.checkForServerUpgrade()` 检查源库。显式指定目标版本，涉及启动选项时提供对应的配置文件，区分检查通过、发现问题和缺少权限导致的跳过。
 
-### 2.1 新旧驱动兼容方案
+检查工具能识别部分对象定义和配置问题，但无法推断应用如何拼接订单筛选条件。还需准备业务样本，记录绑定参数、返回主键、列类型、排序及预期错误。样本应包含空值、重复排序键和边界日期。
 
-需要连接 8.0 的服务端驱动必须满足最低版本：Python 的 `PyMySQL` 需升级到 1.0.2 以上并安装 `cryptography`；Go 的 `go-sql-driver/mysql` 需升级到 1.7 以上；Java 的 JDBC 驱动需升级到 8.0.13 以上。
+| 验证对象 | 固定条件 | 判定依据 |
+| --- | --- | --- |
+| 应用连接 | 驱动构建、证书链、账号来源 | 新连接命中预期账号且通过身份校验 |
+| 订单检索 | 同一数据快照与参数类型 | 主键集合、结果次序符合接口约定 |
+| 资金流水 | 同一结算边界和币种 | 分组金额及明细关联一致 |
+| 故障恢复 | 相同备份起点与日志截止点 | 已提交记录可查，重复请求不产生额外扣款 |
 
-老服务无法立刻升驱动的，我们先将对应账号插件降级，并把密码哈希保留兼容。验证阶段用 `SELECT plugin FROM mysql.user` 全量核对，任何非预期账号都不允许漏网。
+## 二、按实际连接路径验证认证插件
 
-需要注意的是，很多 Python 运维脚本仍在使用旧版 `mysql-connector-python` 或未安装 `cryptography` 的 `PyMySQL`，虽然应用主服务已经升级驱动，但备份、对账、离线导数等边缘脚本往往被遗漏。我们在升级前把所有内网镜像和宿主机定时任务的依赖清单统一扫了一遍，强制锁定最低驱动版本，并把依赖校验写进了 CI 流水线。
+MySQL 8.0.36 默认使用 `caching_sha2_password` 创建未指定插件的账号。默认值变更不等于已有账号全部改用新插件。升级后旧账号仍能登录，并不能证明同一驱动支持新账号。
 
-### 2.2 账号灰度迁移脚本
+### 区分账号与连接配置
 
-切换过程中我还踩了 `ALTER USER` 的坑：5.7 支持 `IDENTIFIED WITH mysql_native_password`，但 8.0 里部分旧写法要加显式密码重设，否则报错无法完成插件迁移。
+MySQL 用用户名和来源主机共同标识账号。经过代理或网络地址转换后，服务器看到的来源可能变化。相同用户名命中不同授权记录时，插件、密码和加密要求都可能不同。
 
-同时注意 `caching_sha2_password` 在首次缓存未命中时会产生额外 RTT，如果高并发短连接频繁建连，认证延迟会上升 0.5 到 1 毫秒。生产务必配合连接池复用连接。
-
-| 认证插件 | 密码传输与缓存 | 老驱动兼容性 | 安全等级 | 推荐落地方式 |
-| --- | --- | --- | --- | --- |
-| `mysql_native_password` | SHA1 挑战，无缓存 | 全部 5.7 时代驱动 | 较低，8.4 已弃用 | 仅过渡期老账号临时保留 |
-| `caching_sha2_password` | SHA256，支持服务端缓存 | 需较新驱动与 TLS | 高，8.0 默认 | 新账号与内部服务首选 |
-| `sha256_password` | RSA 加密或 TLS 传输 | 驱动支持较窄 | 高 | 仅在特殊高敏审计账号使用 |
-| TLS + `caching_sha2_password` | 完整加密链路 | 需合法证书与新版驱动 | 最高 | 跨机房公网及核心账务库 |
+以下第一条查询由具备对应查看权限的管理连接执行。后续查询在应用新建的直连会话中执行，分别记录认证命中的账号、服务端身份、会话字符集与当前连接的加密套件。
 
 ```sql
--- 1. 盘点库内所有账号及其认证插件
-SELECT user, host, plugin,
-       password_last_changed
+SELECT User, Host, plugin, ssl_type, account_locked
 FROM mysql.user
-WHERE user NOT LIKE 'mysql.%'
-ORDER BY plugin, user;
+WHERE User IN ('order_reader', 'order_worker')
+ORDER BY User, Host;
 
--- 2. 存量老应用账号过渡期显式指定原生插件
-ALTER USER 'legacy_app'@'10.%'
-IDENTIFIED WITH mysql_native_password BY 'TempRotate#2026';
-
--- 3. 新建高版本服务强制使用 SHA2 插件并限定来源网段
-CREATE USER 'order_svc_v8'@'10.20.%'
-IDENTIFIED WITH caching_sha2_password BY 'StrongPass!9012';
-GRANT SELECT, INSERT, UPDATE ON trade_db.* TO 'order_svc_v8'@'10.20.%';
-
--- 4. 验证客户端默认认证插件配置
-SHOW VARIABLES LIKE 'default_authentication_plugin';
-SHOW VARIABLES LIKE 'have_ssl';
+SELECT USER() AS login_origin, CURRENT_USER() AS grant_account,
+       @@server_uuid AS instance_id, VERSION() AS server_version,
+       @@session.character_set_client AS client_charset,
+       @@session.collation_connection AS connection_rule,
+       @@session.sql_mode AS session_mode, @@session.time_zone AS session_zone;
+SHOW SESSION STATUS LIKE 'Ssl_cipher';
 ```
 
-## 三、字符集与排序规则统一治理
+`USER()` 反映连接提交的用户名和来源，直接运行的 `CURRENT_USER()` 显示用于权限检查的账号。两列不要求逐字相同，例如授权记录可以使用主机模式。核验重点是授权范围是否符合预期。
 
-8.0 最大的隐形成本来自排序规则。5.7 默认用 `utf8mb4_general_ci`，8.0 改成 `utf8mb4_0900_ai_ci`，这不仅是名字变了，比较算法、权重和性能也完全不同。
+在直接 TCP 连接上，非空的 `Ssl_cipher` 表示当前连接协商了加密套件，不能证明客户端验证过证书主机名。若代理终止 TLS，应用到代理和代理到数据库的两段链路需要分别验证。
 
-跨表关联时，如果两张表排序规则不一致，MySQL 直接抛出 `Illegal mix of collations`，导致原本正常的报表和订单查询全挂。更隐蔽的是，应用代码里写死 `utf8mb4_general_ci` 的建表语句，会在 8.0 混用两类规则。
+### 复现首次完整认证
 
-### 3.1 排序规则冲突根因
+`caching_sha2_password` 支持服务端缓存。缓存命中时可以快速认证，缓存未命中时需要完整认证。长时间复用的连接既不重新握手，也无法揭示容器更新后证书路径缺失的问题。
 
-我们做了两轮排查，发现 2.8TB 数据里，78% 的表是老规则 `utf8mb4_general_ci`，12% 是新规则 `utf8mb4_0900_ai_ci`，剩余 10% 是历史遗留的 `utf8_general_ci`。
+在隔离的目标版本实例中创建专用测试账号，使用与应用相同的驱动和证书配置完成首次连接。关闭物理连接后再次连接，再轮换测试账号凭据并新建连接，比较完整认证和快速认证路径上的错误。
 
-排序规则差异带来的业务隐患比报错更可怕：某些包含生僻字符、重音符号或 emoji 的昵称排序结果会变化；同一索引在两种规则下长度上限也差异明显，8.0 默认必须适配 `innodb_large_prefix` 早已移除后的 3072 字节限制。
-
-### 3.2 存量表批量巡检
-
-我写了一条查询把所有库的表和列排序规则拉出来分组统计。对于核心大表，在线 `ALTER TABLE ... CONVERT TO CHARACTER SET` 会触发重建表，2.8TB 不能一次性全跑完。
-
-我们的策略是：先统一连接字符集 `utf8mb4`，对数据量小于 5GB 的表在维护窗口批量转换；超大表则用在线 DDL 工具按 20GB 切片灰度执行，每批执行完核对主从延迟低于 3 秒。
-
-另外，应用连接串里的字符集参数也不能只看服务端默认值。部分连接池在初始化时会缓存老版本协商的排序规则，服务端完成参数调整后如果未重启连接池，新老会话混用仍会偶发比较报错。切换前后我们分别在业务低峰批量重建连接，并在监控里盯紧字符集切换引发的临时表与排序内存上涨。
-
-| 对比维度 | MySQL 5.7 默认 | MySQL 8.0 默认 | 业务影响 | 应对策略 |
-| --- | --- | --- | --- | --- |
-| 默认排序规则 | `utf8mb4_general_ci` | `utf8mb4_0900_ai_ci` | 混合关联报错、排序变化 | 存量表统一或兼容转换 |
-| 索引最大长度 | 3072 字节（需大前缀） | 默认 3072 字节 | 超长索引旧表单可能失败 | 建表前测算 utf8mb4 列宽 |
-| 字符比较性能 | 较基础权重 | Unicode 9.0 更准确 | 某些索引选择性变化 | 压测确认执行计划走索引 |
-| 别名解析规则 | 宽松匹配 | 严格遵循标准 | 模糊列别名可能报错 | SQL 显式写全表名与别名 |
+以下示例使用 MySQL 8.0.36 的随机密码语法。前提是测试库 `trade_db` 已存在，数据库看到的客户端来源为示例地址。建号返回的随机密码应通过受控渠道交付，避免写入流水线日志。
 
 ```sql
--- 1. 统计各库表排序规则分布
-SELECT table_schema, table_collation,
-       COUNT(*) AS table_cnt,
-       ROUND(SUM(data_length + index_length) / 1024 / 1024 / 1024, 2) AS size_gb
-FROM information_schema.tables
-WHERE table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')
-GROUP BY table_schema, table_collation
-ORDER BY size_gb DESC;
-
--- 2. 查找跨规则或非 utf8mb4 列
-SELECT table_schema, table_name, column_name, character_set_name, collation_name
-FROM information_schema.columns
-WHERE collation_name IS NOT NULL
-  AND collation_name NOT IN ('utf8mb4_general_ci', 'utf8mb4_0900_ai_ci')
-LIMIT 100;
-
--- 3. 小表批量转换示例（大表需用 gh-ost 或 pt-online-schema-change 切片）
-ALTER TABLE trade_db.small_config
-  CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE USER 'order_reader'@'192.0.2.15'
+  IDENTIFIED WITH caching_sha2_password BY RANDOM PASSWORD
+  REQUIRE SSL;
+GRANT SELECT ON trade_db.* TO 'order_reader'@'192.0.2.15';
+SHOW GRANTS FOR 'order_reader'@'192.0.2.15';
 ```
 
-## 四、保留字冲突与隐式行为变化
+`REQUIRE SSL` 约束连接加密，客户端仍需配置信任根和主机名校验。使用支持该选项的 MySQL 客户端时，可设置 `--ssl-mode=VERIFY_IDENTITY`，连接名应与证书中的服务名称匹配。
 
-除了认证和字符集，8.0 新增了一批保留字，最常撞车的是 `rank`、`groups`、`lead`、`function`、`system`、`window`、`rows`、`cube`。我们报表服务里一张历史表就用了 `rank` 做列名，虽然在 5.7 非保留字里跑得好好的，升级 8.0 后直接语法报错。
+反向验证可在测试环境中改用不匹配的主机别名，保持网络路径和信任根不变。若连接仍然成功，应检查驱动是否忽略校验选项，或代理是否替换了实际连接名。验证结束后恢复正确配置。
 
-另外 `GROUP BY ... ASC/DESC` 这种 5.7 已弃用的语法在 8.0 被彻底移除，`VALUES()` 函数在 `ON DUPLICATE KEY UPDATE` 里也标记弃用，而 `sql_mode` 默认包含了 `STRICT_TRANS_TABLES`、`ONLY_FULL_GROUP_BY` 与 `NO_ZERO_DATE`。
+### 安排旧账号退出顺序
 
-### 4.1 保留字与语法报错
+账号插件迁移需要按新插件要求设置凭据，不能直接把旧插件的认证字符串复制成新插件的凭据。切换前可按最小权限建立并行账号，逐个更新应用、备份任务、监控采集器和离线报表的连接配置。
 
-为了不漏掉藏在代码库和定时任务里的 SQL，我写了一个简单 Python 扫描脚本，把近半年的慢日志、应用 SQL 常量与存储过程全量提取出来，扫描 8.0 新增保留字与已移除语法。
+旧版驱动若无法识别握手中的插件名称，即使对应账号仍使用旧插件，也可能在账号匹配前失败。应以实际驱动构建的连接测试为准，避免把统一降低服务端默认认证要求当成兼容性修复。
 
-扫描一共命中 14 条语句，其中 6 条是未加反引号的 `rank`、`groups` 字段，5 条是过时的 `GROUP BY col DESC`，3 条依赖旧版隐式类型转换。发版前全部完成加反引号与改写。
+连接池完成替换后，检查旧账号的新建连接和计划任务执行记录。确认低频任务也已覆盖，再锁定旧账号并验证依赖。账号清理应与数据库切换分开安排，避免无法区分授权故障和路由故障。
 
-### 4.2 排序分组与隐式行为变化
+## 三、从列定义定位排序规则差异
 
-8.0 的优化器比 5.7 更激进，某些原本走索引的查询在统计信息不准时可能改成全表扫描或 Hash Join。特别要注意 `utf8mb4_0900_ai_ci` 下，带前导空格和尾部空格的比较行为与 5.7 有细微差别。
+字符集规定文本如何编码，排序规则定义比较权重。未定制的 MySQL 5.7 服务端默认组合为 `latin1` 与 `latin1_swedish_ci`，并非所有旧表都使用 `utf8mb4_general_ci`。
 
-我们在预演库跑完所有核心定时任务的 SQL 后，用新索引做好了统计信息刷新，并保留 `sql_mode` 与 5.7 一致的兼容列表，避免大小写或零日期历史脏数据触发表级写入失败。
+MySQL 8.0.36 的服务端默认组合为 `utf8mb4` 与 `utf8mb4_0900_ai_ci`。新建对象可能继承数据库或表的默认值，已有列不会随服务端默认值改变。比较行为应从参与表达式的列开始确认。
 
-```python
-import re
-from pathlib import Path
+### 逐层核对默认值
 
-RESERVED = ("rank", "groups", "lead", "function", "system", "window", "rows")
-REMOVED = [
-    re.compile(r"group\s+by\s+[^;]*\b(asc|desc)\b", re.I),
-    re.compile(r"\bvalues\s*\([^)]*\)\s*\)\s*on\s+duplicate", re.I),
-]
+以下查询同时列出数据库默认值、表默认值和实际字符列规则。只按表级默认值分组会遗漏显式指定规则的列，也无法发现历史迁移中只修改部分关联键的情况。
 
-def scan_sql_file(path: Path) -> list[str]:
-    hits = []
-    for i, ln in enumerate(path.read_text("utf-8-sig", errors="ignore").splitlines(), 1):
-        low = ln.lower()
-        for w in RESERVED:
-            if re.search(rf"\b{w}\b", low) and f"`{w}`" not in low:
-                hits.append(f"{path.name}:{i} reserved:{w}")
-        if any(r.search(ln) for r in REMOVED):
-            hits.append(f"{path.name}:{i} removed_syntax")
-    return hits
+```sql
+SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE,
+       s.DEFAULT_COLLATION_NAME AS schema_rule,
+       t.TABLE_COLLATION AS table_rule,
+       c.CHARACTER_SET_NAME AS charset_name,
+       c.COLLATION_NAME AS column_rule
+FROM information_schema.COLUMNS AS c
+JOIN information_schema.TABLES AS t
+  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+JOIN information_schema.SCHEMATA AS s
+  ON s.SCHEMA_NAME = c.TABLE_SCHEMA
+WHERE c.TABLE_SCHEMA = 'trade_db'
+  AND t.TABLE_TYPE = 'BASE TABLE'
+  AND c.COLLATION_NAME IS NOT NULL
+ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION;
 ```
 
-## 五、GTID 复制与主从升级切换
+先按业务关系把订单表的外部编号、渠道映射表的渠道编号和流水表的订单引用配成列对。对照每个字段的字符集、排序规则、可空性和索引定义，再查应用是否在表达式中显式转换字段。
 
-原集群是 5.7 主从结构，为了降低切换复杂度，我们在搭建 8.0 从库前先在 5.7 主库打开了 `enforce_gtid_consistency=ON` 与 `gtid_mode=ON_PERMISSIVE`，观察 24 小时确认无隐蔽 MYISAM 事务隐式提交。
+不同规则并不必然导致 `Illegal mix of collations`。MySQL 会依据表达式的排序规则强制性等条件决定比较规则。列与普通字面量比较时通常沿用列规则，同等强制性的两个列则可能无法自动协调。
 
-这一步非常关键：从 5.7 到 8.0 做复制搭桥，如果只用 binlog 文件名加位点，一旦中途切流出错很难平滑回滚；启用 GTID 后，主从切换可以直接按 `auto_position=1` 对齐。
+`SET NAMES` 调整连接相关变量，不会改写已有列定义。显式 `COLLATE` 可以限定本次比较，但必须与表达式的字符集兼容。字符集不同时应先验证编码，再决定是否使用字符集转换。
 
-### 5.1 主从拓扑升级顺序
+### 用尾空格复现差异
 
-我们采用“原地新建从库、逻辑校验、切主、反向复制”的顺序，全程保留 5.7 老主在只读待命状态 24 小时。切记不要直接对 5.7 主库原地 `in-place upgrade` 做首次切换，一旦失败回退窗口极长。
+以下实验在已选定测试库的 8.0.36 新会话中执行。使用 `VARCHAR` 保留尾空格，使用十六进制输出确认输入字节。临时表随连接关闭而清除，重新执行可换用新会话。
 
-具体流程是：先从离线热备恢复搭建一台 8.0 从库，开启 GTID 追平后，在低峰期将流量入口指到 8.0；同时把老 5.7 改成 8.0 的反向从库，用于紧急回滚追数据。
+```sql
+CREATE TEMPORARY TABLE order_keys (
+  id INT PRIMARY KEY,
+  code VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL
+);
+INSERT INTO order_keys VALUES (1, 'AB'), (2, 'AB '), (3, 'ab');
+SELECT id, HEX(code) AS raw_code,
+       code = _utf8mb4'AB' AS old_match,
+       code COLLATE utf8mb4_0900_ai_ci = _utf8mb4'AB' AS new_match
+FROM order_keys ORDER BY id;
 
-### 5.2 复制参数关键核对
-
-8.0 的复制参数命名有两处容易踩坑：5.7 里的 `expire_logs_days` 被弃用，8.0 用 `binlog_expire_logs_seconds`；如果还写老参数，日志轮转可能不按预期工作，把磁盘撑爆。
-
-此外，8.0 默认 `binlog_format=ROW`、`binlog_row_image=FULL`，如果存在无主键大表，从库回放时锁扫描会非常严重。我们在升级前专门跑了无主键表巡检，给三张大表补了自增主键。
-
-并行复制参数在 8.0 里也发生过命名迁移，老配置里的 `slave_parallel_workers` 与 `slave_parallel_type` 在 8.0.26 以后逐步改用 `replica_` 前缀，混写虽能兼容一段时间但会在日志里刷出大量弃用告警，容易掩盖真正需要处理的错误。我们把主从配置模板统一清洗成新命名，并同步复核了 `sync_binlog` 与刷盘策略，避免切换瞬间 IO 冲高拖慢写入。
-
-```yaml
-# MySQL 8.0 从库与主库关键配置核对（my.cnf 片段）
-[mysqld]
-server_id = 10802
-log_bin = mysql-bin
-binlog_format = ROW
-binlog_row_image = MINIMAL
-binlog_expire_logs_seconds = 604800
-sync_binlog = 1
-
-gtid_mode = ON
-enforce_gtid_consistency = ON
-replica_parallel_workers = 8
-replica_preserve_commit_order = ON
-replica_parallel_type = LOGICAL_CLOCK
-
-innodb_redo_log_capacity = 4G
-innodb_flush_log_at_trx_commit = 1
-default_authentication_plugin = caching_sha2_password
-
-# 兼容过渡期（若存在老客户端连接从库核查）
-sql_mode = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+SELECT code COLLATE utf8mb4_0900_ai_ci AS target_key,
+       COUNT(*) AS n, GROUP_CONCAT(id ORDER BY id) AS member_ids
+FROM order_keys
+GROUP BY code COLLATE utf8mb4_0900_ai_ci
+HAVING COUNT(*) > 1;
 ```
 
-## 六、备份回滚演练与双写切流验证
+样本中的 `AB` 和 `AB ` 分别编码为 `4142` 和 `414220`。旧规则采用 `PAD SPACE`，比较时忽略尾部填充空格；示例新规则采用 `NO PAD`，尾空格参与比较。差异并非前导空格被自动删除。
 
-升级核心库最忌讳“只准备升级脚本，没准备回滚脚本”。我们在正式窗口前专门做了一个 8 小时回滚演练：模拟 8.0 主库在切流 15 分钟后发现数据写入错误，把业务切回 5.7 主库并补齐差异。
-
-实测纯依赖物理恢复回滚耗时 47 分钟，远超真实业务能接受的停机窗口。后来通过“保留 5.7 老主 + 8.0 同步写反向 binlog”的方案，把回滚 RTO 压到了 3 分钟以内。
-
-### 6.1 时间点回滚方案
-
-正式切流前，我们对 5.7 老主做了一次全量物理备份并记录精确 GTID 点位；切流后 8.0 的 binlog 持续归档到异地对象存储。一旦触发回滚，直接切回 5.7 并将 8.0 增量 binlog 回放至 5.7，保证不丢已成交订单。
-
-演练时我们特意压测了一次主库瞬间写入 200 条并发订单的断点续追，确认补数据脚本幂等、无主键冲突，且耗时仅 92 秒。
-
-### 6.2 流量灰度与校验脚本
-
-切换当天先将报表与分析类只读流量切到 8.0 观察 20 分钟，确认慢查询和连接数平稳后，再切写流量。写入后每 5 分钟对比核心订单表与流水表的行数、金额汇总校验和。
-
-因为 8.0 的排序规则让逐行 `CHECKSUM TABLE` 在两张混合排序规则表上偶尔异常，我们统一改用按自增主键分片的聚合校验脚本，确保结果确定可复现。
-
-| 演练项目 | 预计耗时 | 实际耗时 | 发现风险点 | 优化后结论 |
-| --- | --- | --- | --- | --- |
-| 物理备份还原回滚 | 40 min | 47 min | 2.8TB 解压与日志恢复偏慢 | 仅作灾备，不作为常规回滚 |
-| 切回老主 + binlog 追平 | 5 min | 3 min | 写冲突重放需手动幂等处理 | 修改补丁脚本支持 REPLACE IGNORE |
-| 只读流量灰度 20 分钟 | 20 min | 20 min | 两条旧报表报 collation 冲突 | 提前统一连接排序规则已消除 |
-| 核心表分片汇总对账 | 8 min | 6 min | 长事务导致主从延迟短时升高 | 限制单批 5 万行并限速执行 |
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-BACKUP_DIR="/data/backup/mysql80_rollback_drill"
-mkdir -p "${BACKUP_DIR}"
-
-# 1. 记录切流前主库精确 GTID 点位，作为回滚锚点
-mysql -h10.20.5.11 -uroot -p"${MYSQL_PWD}" -Nse \
-  "SHOW MASTER STATUS\G" > "${BACKUP_DIR}/gtid_anchor.txt"
-
-# 2. 演练导出增量 binlog 并校验可读性
-mysqlbinlog --stop-never \
-  --base64-output=DECODE-ROWS -v \
-  -h10.20.5.12 -P3306 -uroot -p"${MYSQL_PWD}" \
-  --raw --result-file="${BACKUP_DIR}/binlog_" \
-  mysql-bin.000128 &
-PID=$!
-sleep 15
-kill -9 "${PID}" || true
-
-# 3. 检查从库延迟与复制状态
-mysql -h10.20.5.12 -uroot -p"${MYSQL_PWD}" -e \
-  "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Auto_Position"
-```
-
-```text
-# 正式切流与回滚决策门槛（文字版值班速查）
-T+00:00 开启写暂停窗口，核对 replication lag = 0s，8.0 从库状态为 ON
-T+00:03 切写入口至 8.0，放行 5% 写流量，观察错误率 < 0.05%
-T+00:08 放行 100% 写流量，锁定 5.7 老主为 read_only=ON
-T+00:15 执行核心表金额聚合对账，差异必须为 0
-回滚触发线：出现不可逆写入错乱、主从延迟 > 30s 且持续 2 分钟、或核心接口错误率 > 1%
-```
-
-## 七、六个高频坑与现场补救经验
-
-复盘整个升级窗口，真正浪费了我们两小时值班时间的并不是技术深水区，而是几个没提前检查的“小细节”。现在把它们整理出来，每条都给出明确补救动作。
-
-尤其要注意备份恢复脚本与老客户端参数缓存的交互，切勿以为改了服务端参数就万无一失，必要时必须重启连接池才能彻底生效。
-
-### 7.1 六个高频坑清单
-
-下面六条来自我们两轮预演加一轮正式升级，最容易被漏掉的往往是监控脚本和自动化备份，因为它们平时跑得好好的，升级后报错也不会直接打断主链路。
-
-如果在灰度阶段就撞到其中任何一条，先按表里的“立即修复方式”止血，不要一边改代码一边在线做 DDL 放大风险。
-
-| 序号 | 高频坑表现 | 根因定位 | 立即修复方式 |
+| 假设输入 | 旧规则匹配 `AB` | 新规则匹配 `AB` | 判断原因 |
 | --- | --- | --- | --- |
-| 1 | 应用启动报 2059 认证失败 | 老驱动遇到 `caching_sha2_password` | 过渡期账号指定原生插件或升级驱动 |
-| 2 | 查询报排序规则非法混合 | 5.7 老表与 8.0 新表规则不一致 | 统一连接规则并分批转换大表 |
-| 3 | 动态报表 SQL 语法报错 | 字段名撞上 8.0 新增保留字 `rank` | 扫描全部 SQL 并加反引号或重命名 |
-| 4 | 升级后发现老 binlog 日志暴涨 | 仍在用弃用参数 `expire_logs_days` | 改用 `binlog_expire_logs_seconds` |
-| 5 | 从库回放延迟飙升到数百秒 | 业务表缺主键导致行锁扫描扩大 | 给无主键表补主键并开启并行复制 |
-| 6 | 备份脚本报系统表字段缺失 | 8.0 移除 `mysql.plugin` 等旧表结构 | 改用 `mysqlsh util.dumpSchemas` 备份 |
+| `AB` | 是 | 是 | 字节相同 |
+| `AB` 后接普通空格 | 是 | 否 | 尾空格处理不同 |
+| `ab` | 是 | 是 | 两种规则均忽略大小写差异 |
 
-## 八、上线前检查清单与灰度收尾
+按目标规则分组时，样本主键 `1` 和 `3` 属于同一组。临时表只对主键设置唯一约束，因此能保留整组样本。若业务要求编号区分大小写，直接增加目标规则下的唯一索引会违反业务定义。
 
-完成全部改造与演练后，我们在凌晨 2 点用 3 分钟完成写切换，全程核心接口 P99 从老库的 41 毫秒降到 29 毫秒，磁盘 InnoDB 写放大也随 8.0 redo log 动态管理有所改善。
+### 评估索引和表重建
 
-升级完成并不意味着收工，真正的收尾是确认监控、备份、只读分析、定时任务全部切到新版本，并至少连续观察 72 小时没有隐藏异常。
+检查复合唯一键时，需要按完整键组合分组。例如渠道内编号唯一，应把渠道标识也加入分组；允许空值时还要考虑唯一索引可以容纳多个空值的语义。前缀索引应按实际前缀检查，不能只比较完整字段。
 
-### 8.1 上线前检查清单
+切换为 `utf8mb4` 可能提高列的最大编码字节数。索引长度是否超限还与页大小、行格式、复合键和前缀长度有关。排序权重变化与编码长度变化属于不同问题，应分别验证。
 
-- [ ] 所有应用驱动版本满足 8.0 认证要求，账号插件盘点表已签字确认。
-- [ ] 全库表与列排序规则完成统计，跨表 JOIN 路径在预演环境 100% 通过。
-- [ ] SQL 扫描脚本近半年日志检出零残留 8.0 保留字与已移除语法。
-- [ ] 5.7 主库已开启 GTID 一致性并稳定运行超过 24 小时。
-- [ ] 无主键大表已完成主键补齐，`binlog_expire_logs_seconds` 与 redo 容量已核对。
-- [ ] 备份与回滚脚本至少完成一次真实演练，RTO 控制在 5 分钟以内。
-- [ ] 应用连接池已支持自动重连，切流前确认无长事务锁住 DDL 或权限变更。
-- [ ] 仅开放必要网段访问 3306，生产启用 TLS 且禁用匿名账号与空密码账号。
+在隔离副本上执行拟用的表转换语句，比较转换前后的 `SHOW CREATE TABLE`。整表字符集转换可能调整文本类型，还需检查关联外键、临时磁盘空间、元数据锁等待和副本应用速度。
 
-### 8.2 灰度观察与收尾加固
+如果升级目标只是更换数据库版本，可以先保留既有列规则，在新建表语句中明确指定兼容的字符集和排序规则。待版本迁移稳定后，再按关联关系分组转换，避免同时改变比较语义和复制拓扑。
 
-切换后我保留老 5.7 实例只读待命整整 48 小时，确认没有任何回滚需求后，再逐台下线并回收资源。期间每天早晚各跑一次分片对账脚本，确保新老库数据完全一致。
+## 四、验证报表语法与查询结果顺序
 
-另外把升级后的关键监控项沉淀成自动巡检脚本，重点盯复制延迟、连接数、慢日志新增项和 InnoDB 缓冲池命中率，避免小参数在峰值流量下才暴露。
+保留字检查和结果检查应分开执行。前者识别解析器无法接受的语句，后者检查可正常运行但结果顺序、分组范围或类型转换发生变化的语句。编译成功不能替代业务结果比较。
 
-监控之外，我们在灰度观察期还准备了按表粒度对比的延迟告警。新版本优化器在统计信息未及时更新时，个别大表的执行计划可能从索引范围扫描退化为全表扫描，高峰期就会把 CPU 拉满。为此我们提前对核心表完成了 `ANALYZE TABLE` 刷新，并把慢查询阈值收紧到五百毫秒，确保一旦出现计划跳变能在分钟级发现并回退。
+### 从对象名追踪动态语句
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-HOST="10.20.5.12"
-USER="monitor"
+在目标版本的结构副本中，可以把列名与 `information_schema.KEYWORDS` 关联，筛选 `RESERVED = 1` 的记录。命中表示存在引用风险，不代表全部引用都需要改名。反引号引用的标识符与函数调用需要分别判断。
 
-mysql -h"${HOST}" -u"${USER}" -p"${MYSQL_PWD}" -e "
-SELECT VERSION() AS version,
-       @@gtid_mode AS gtid_mode,
-       @@binlog_expire_logs_seconds AS binlog_ttl,
-       @@innodb_redo_log_capacity AS redo_bytes;
+`rank` 在目标版本中属于保留字。历史报表若直接拼接列名，可能在排序或筛选分支中产生语法错误。修复时使用固定的标识符映射，值继续通过参数绑定传入，避免直接拼接外部输入。
 
-SHOW REPLICA STATUS\G
-" | awk '/version|gtid_mode|binlog_ttl|redo_bytes|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source/ {print}'
+仅扫描慢日志会漏掉尚未执行的报表模板。应展开可选过滤条件，覆盖空列表、单值和多值分支，并在隔离库中按应用实际采用的预处理方式执行。存储过程、视图和事件还需检查定义及执行权限。
+
+### 给分组结果明确排序
+
+旧式 `GROUP BY` 后附加排序方向的写法不能用于目标版本。分组决定哪些行参与聚合，输出顺序由 `ORDER BY` 定义。分页时若只按金额排序，相同金额的多组记录仍可能交换位置。
+
+以下假设报表按渠道和等级统计金额。测试数据特意使不同分组得到相同合计值，便于检查排序键是否完整。金额采用整数分，避免浮点舍入影响结果判断。
+
+```sql
+CREATE TEMPORARY TABLE report_rows (
+  id INT PRIMARY KEY, channel_id INT NOT NULL,
+  `rank` INT NOT NULL, amount_cents BIGINT NOT NULL
+);
+INSERT INTO report_rows VALUES
+  (1, 10, 2, 300), (2, 10, 2, 200),
+  (3, 20, 1, 500), (4, 10, 1, 500);
+
+SELECT channel_id, `rank`, SUM(amount_cents) AS total_cents
+FROM report_rows
+GROUP BY channel_id, `rank`
+ORDER BY total_cents DESC, channel_id ASC, `rank` ASC;
 ```
 
-回头看 MySQL 5.7 升级 8.0 这件事，技术难点其实都摆在明面上：认证插件、排序规则、保留字、复制与回滚。真正决定成败的是把每一条风险提前落到检查项和演练脚本里，用可量化门槛替代“看着应该没问题”的侥幸心理。
+按样本计算，各组金额均为 `500` 分，结果应依次为渠道与等级组合 `(10, 1)`、`(10, 2)`、`(20, 1)`。若遗漏等级排序，同一渠道内部就没有确定的先后关系。
+
+稳定排序只解决同一数据集上的次序问题。连续翻页期间若有新订单提交，偏移量分页仍可能重复或遗漏记录。导出任务应固定一致性快照，或使用明确的截止批次，避免把并发变化归因于版本差异。
+
+### 分离模式差异与计划变化
+
+`ONLY_FULL_GROUP_BY` 并非目标版本独有。应比较两端业务会话中的实际模式。非聚合字段既不在分组键内、又不能由分组键确定时，需要定义取值规则，而不是关闭模式让结果任意取值。
+
+涉及日期的测试要固定会话时区，区分 `TIMESTAMP` 的时区转换和 `DATETIME` 的日历值。对于前导零有业务含义的编号，应绑定字符串参数，防止数字比较合并原本不同的编号。
+
+查询结果一致后，再使用 `EXPLAIN` 比较访问路径、预估扫描行数与排序方式。若显式转换包裹索引列，原有索引查找可能退化。先比较转换方向与列定义，再评估新增索引和统计信息更新。
+
+## 五、构造可核验的单向复制链路
+
+以下假设源库已经启用二进制日志，使用行格式记录业务变更，并且整条复制链上的 `gtid_mode` 与 `enforce_gtid_consistency` 均为 `ON`。匿名事务迁移应作为独立变更完成。
+
+### 确认快照与事务集合
+
+全局事务标识符 GTID 用于标识事务，自动定位根据副本报告的事务集合请求缺失事务。自动定位不复制历史快照，也不提供同步提交保证。空库若缺少初始数据，连接成功不代表数据完整。
+
+一种准备方式是在隔离主机上用匹配的旧版工具恢复一致备份，先用旧版服务验证恢复内容，再按受支持的升级路径升级该副本。恢复节点启动前应禁止自动接入原拓扑，关闭事件调度并隔离应用入口。
+
+从物理副本创建新实例时，必须确认 `server_id` 和 `server_uuid` 均与源库不同。保留源事务的历史标识与复制服务器身份属于不同要求，不能通过随意清除已执行集合解决身份冲突。
+
+备份元数据中的事务集合必须对应实际恢复的数据边界。把备份结束后另行读取的最新集合写成快照起点，可能导致副本跳过快照中尚不存在的事务。遇到起点无法证明的备份，应重新准备一致副本。
+
+### 检查日志是否足够
+
+在源库记录已执行集合和已清理集合，在目标库记录已执行集合。对于完整复制且无过滤的示例，源库已经清理而目标库尚未执行的部分，不能再直接从源库现存日志获取。
+
+以下查询在两端分别执行。随后在隔离会话中用假设集合演示差集运算，示例标识符仅代表同一个源实例。区间端点均包含在对应的事务集合中。
+
+```sql
+SELECT @@server_id, @@server_uuid, @@global.log_bin,
+       @@global.gtid_mode, @@global.enforce_gtid_consistency,
+       @@global.gtid_executed, @@global.gtid_purged;
+
+SET @sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+SET @src_done = CONCAT(@sid, ':1-120');
+SET @src_purged = CONCAT(@sid, ':1-90');
+SET @dst_done = CONCAT(@sid, ':1-85');
+SELECT GTID_SUBTRACT(@src_done, @dst_done) AS still_needed,
+       GTID_SUBTRACT(@src_purged, @dst_done) AS missing_from_source;
+```
+
+假设副本已执行到 `85`，源库已执行到 `120`，其中截至 `90` 的事务日志已经清理。副本缺少 `86–120`，而源库现存日志无法提供 `86–90`。延长后续日志保留期不能补回已经清理的内容。
+
+此时可以从经过验证的完整归档补足缺口，或重新制作包含缺失事务的基线。不能注入空事务伪造执行进度。正式环境中的集合可能包含多个来源和不连续区间，应直接使用集合运算。
+
+### 核对接收和应用状态
+
+候选库采用受限复制账号和经过身份验证的加密连接。在目标版本使用 `CHANGE REPLICATION SOURCE TO` 配置源地址及 `SOURCE_AUTO_POSITION = 1`，凭据通过受控配置流程交付，避免进入命令历史。
+
+启动复制后检查 `SHOW REPLICA STATUS` 的源端身份、自动定位、接收线程、应用线程、过滤规则和最近错误。接收线程正常只表明能够获取日志，应用线程仍可能因行冲突或对象定义不同而停止。
+
+保留候选库的 `super_read_only` 保护，复制应用线程仍可回放源事务。测试写入放在独立沙箱，避免产生候选库独有的业务历史。源端结构变更也应冻结，避免在验证完成后引入未检查的新对象。
+
+## 六、冻结写入并验证最终事务边界
+
+切换前的只读流量可以用于观察查询行为，但对刚写入的数据有立即可见要求的请求不能任意转发到异步副本。读写依赖未拆分时，应使用脱离业务响应路径的查询回放。
+
+### 封锁所有写入来源
+
+先暂停应用写入口、队列消费者、定时任务和自动故障转移，确认直连脚本无法绕过代理。等待已发出的事务完成，检查活动事务和待决分布式事务，明确超时请求的提交状态。
+
+在源库开启 `super_read_only` 并核对实际状态。只读变量不能代替网络隔离，具备管理权限的自动化仍可能修改开关。还需确认源库没有上游复制线程继续引入变更，事件调度不会恢复执行。
+
+写入停止后读取源库的最终事务集合，完整传递给目标库。以下目标端语句使用假设集合，等待上限假设为 `30` 秒；正式演练必须替换为源端实际输出，不能沿用示例区间。
+
+```sql
+-- 5.7 源库：写入隔离后采集
+SELECT @@global.read_only, @@global.super_read_only,
+       @@global.gtid_executed AS frozen_set;
+
+-- 8.0 候选库：替换为完整的源端集合
+SET @frozen = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:1-120';
+SELECT WAIT_FOR_EXECUTED_GTID_SET(@frozen, 30) AS wait_result;
+SELECT GTID_SUBTRACT(@frozen, @@global.gtid_executed) AS pending,
+       GTID_SUBTRACT(@@global.gtid_executed, @frozen) AS extra;
+SHOW REPLICA STATUS;
+```
+
+等待函数返回 `0` 表示指定集合已执行，返回 `1` 表示超时。超时、报错或 `pending` 非空时停止切换。`extra` 非空时逐项核实来源，不能把候选库独立产生的业务事务视为可忽略差异。
+
+源端再次读取的集合应与冻结记录一致。若集合仍在增加，先定位残留写入来源，再重新确定截止点。`Seconds_Behind_Source` 是延迟估算值，不能证明某笔指定事务已经在副本提交。
+
+### 用业务明细验证集合
+
+即使 GTID 集合相符，复制过滤、错误的初始化或历史跳过操作仍可能造成数据差异。两端保持业务只读，按同一主键区间比较订单行数、金额、状态与外部编号原始字节，再核对关联流水。
+
+以下假设 `trade_db.orders` 使用整数订单主键，币种和状态为非空字符列，金额以整数分保存。区间采用左闭右开形式，相邻批次共享边界但不重复计算边界行。
+
+```sql
+SET @lo = 1000, @hi = 2000;
+SELECT HEX(currency) AS currency_bytes, HEX(status) AS status_bytes,
+       COUNT(*) AS row_count, COUNT(amount_cents) AS amount_count,
+       SUM(amount_cents) AS amount_sum
+FROM trade_db.orders
+WHERE order_id >= @lo AND order_id < @hi
+GROUP BY HEX(currency), HEX(status)
+ORDER BY currency_bytes, status_bytes;
+
+SELECT order_id, HEX(external_code) AS code_bytes,
+       HEX(currency) AS currency_bytes, HEX(status) AS status_bytes,
+       amount_cents
+FROM trade_db.orders
+WHERE order_id >= @lo AND order_id < @hi
+ORDER BY order_id;
+```
+
+`COUNT(amount_cents)` 不包含空值，和总行数一起比较可识别金额缺失。金额合计相同仍可能存在两笔方向相反的差错，因此汇总只用于定位范围，关键区间应按主键逐行比较。
+
+外部编号若允许字符集转换，字节不同未必说明文本损坏。此时还应把两端结果按约定编码解码后比较，并单独检查编码转换警告。对于要求逐字节一致的业务键，则应直接核对原始字节。
+
+### 转移唯一写入权限
+
+核对通过后，在候选库停止复制并保留通道元数据，确认源库仍被隔离。把代理指向保持只读的候选库，清理旧连接池，用应用账号核验目标实例身份，再仅在新库解除只读保护。
+
+首笔受控写入应带有可查询的业务请求号，验证订单、流水和事务消息的关联关系。即使只放行部分请求，剩余写请求也应排队或拒绝，不能继续写向同一数据集的旧库。
+
+## 七、按提交状态设计回滚演练
+
+路由切回只能改变后续请求的目的地，不能把新库上的已提交事务搬回旧库。MySQL 不支持把从 8.0 到 5.7 的降版本复制作为常规回滚路径，也不能假定新版二进制日志可直接在旧版重放。
+
+| 演练条件 | 首要动作 | 恢复写入的前提 |
+| --- | --- | --- |
+| 尚未开放新库写入 | 保持候选库只读并撤销路由变更 | 旧库仍包含完整业务历史 |
+| 新库请求超时，提交未知 | 暂停重试并查询请求号和流水 | 确认事务结果及外部副作用 |
+| 新库已有独立提交 | 保留新库与日志，优先修复新版服务 | 新增交易完整且业务校验通过 |
+| 必须恢复旧版本服务 | 隔离两端并执行已验证的逻辑迁移 | 增量、删除、约束和外部状态均已核对 |
+
+### 演练开放写入前撤销
+
+隔离演练中保持候选库只读，在代理改向后刻意使用缺少查询权限的测试账号。预期现象是连接建立成功但订单查询被拒绝。记录认证账号和授权错误，验证监控能区分登录失败与权限不足。
+
+撤销时先关闭候选库入口，确认未产生独立写入并排空目标连接。代理恢复指向旧库后，先用只读查询确认实例身份，再解除旧库保护，按顺序恢复消费者、应用写入和调度任务。
+
+### 演练提交响应丢失
+
+在独立沙箱中为业务请求号设置唯一约束，提交一笔订单及配套流水。测试程序在数据库提交成功后丢弃返回结果，模拟调用端未收到确认。随后使用原请求号重试，并核对最终订单和流水条数。
+
+预期行为是重复请求返回既有交易结果，不重复扣款。若请求号相同但金额不同，应报告幂等冲突，不能直接覆盖原记录。存在外部支付或消息投递时，还要查询对应系统的处理状态。
+
+该分支即使客户端只收到超时错误，旧库也已缺少新交易。恢复路径应优先保留新库数据，例如回退兼容新版数据库的应用版本，或在相同数据库版本上恢复备份并回放连续日志。
+
+### 验证跨版本逻辑补偿
+
+必须返回旧版本时，先冻结新库，保存切换边界之后的变更清单。增量范围包括新增订单、旧订单状态更新、退款和删除记录。仅按最大自增主键导出会遗漏对历史记录的修改。
+
+在旧版隔离副本中按业务事务顺序应用经过映射的变更，明确新字段、枚举值和字符集的兼容策略。遇到无法表示的值或唯一键冲突时停止导入，保留冲突明细，不使用忽略错误的批量写入。
+
+补偿结束后再次运行同一份变更清单，验证重复执行不会新增流水或覆盖后续状态。若没有完整的变更来源，或外部支付状态无法核实，就不能把旧库重新开放为可写服务。
+
+## 八、用恢复验证完成升级验收
+
+旧库冻结后的数据只能作为切换时点的基线。新库开始接收业务写入后，直接比较两端当前总金额必然受到新增交易影响。持续对账应使用共同的结算批次或可证明一致的数据截止点。
+
+### 记录恢复时间与数据缺口
+
+恢复时间从业务不可用开始计算，到关键写请求和后续查询均通过为止。分别记录发现异常、封锁入口、确认事务、恢复数据、重建连接和验证业务的耗时，避免用代理切换耗时代替整体恢复时间。
+
+恢复点应以能够证明存在的最后一笔已提交业务记录为依据。选取备份完成前后及日志轮转附近的测试交易，在独立恢复环境中核对记录与事务边界，检查归档链是否连续以及密钥和证书能否正常使用。
+
+### 核对上线后的运行条件
+
+- [ ] 业务连接池、备份工具和监控任务均通过新建连接验证，账号来源、授权范围与证书校验结果符合预期。
+- [ ] 核心关联键的比较规则已明确，尾空格、大小写、空值和分页边界均有对应的预期结果。
+- [ ] 冻结集合、复制状态、分片明细与首笔新交易的请求号已记录，独立提交前后的处置流程均可执行。
+- [ ] 新库备份已在隔离环境中恢复，日志可连续应用到选定截止点，恢复后的订单与流水能够完成核验。
+
+旧库退役前还需确认报表读取、自动故障转移和定时任务不再引用旧地址。观察期应覆盖实际业务周期，尤其是结算、归档和低频导出任务。新库具备独立恢复能力后，再按保留策略处理旧实例。

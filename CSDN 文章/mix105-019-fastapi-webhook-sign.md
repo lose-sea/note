@@ -1,371 +1,392 @@
 # FastAPI Webhook 接收器实战：验签、异步入队与幂等重试
 
-> 凌晨两点半，支付渠道的一次抖动引发了上游 400 次/秒的重试风暴。我们的 FastAPI 回调接口在请求线程里直接写库、调通知、算对账，5 秒超时触发上游二次重发，三分钟内就把数据库连接池打满。复盘后我用「原始字节验签 + Redis Stream 异步入队 + MySQL 状态机幂等」重构了整条链路，P99 响应从 1800ms 压到 18ms，重复入账彻底归零。
+支付平台发送一条付款成功通知，接收端完成入队，但返回的 HTTP 响应在传输中丢失。平台再次投递时，队列里可能出现两条合法消息。两次验签都能通过，订单却只能从待支付变为已支付一次。
 
-本文按生产落地顺序拆解 FastAPI Webhook 接收器的完整工程实践，涵盖安全验签、异步解耦、幂等表设计、消费者组退避重试以及死信巡检重放。所有参数与代码片段都来自真实线上架构裁剪，可直接照搬进你的服务。
+这个假设区分了三个问题：签名能否证明报文来自持有密钥的发送方，接收端依据什么返回成功，以及消费端怎样判定一次付款已经生效。三个问题分别对应字节校验、写入确认和数据库事务。
 
-## 一、Webhook接入常见事故现场与目标
+## 一、回调接收与业务完成的边界
 
-接入第三方支付、IM 机器人、Git 平台或物流回调时，很多团队最初都只写一个 `POST /webhook` 接口，把业务逻辑全塞进路由函数。流量低时相安无事，一旦遇到上游批量补推或下游短暂抖动，事故往往成串爆发。
+### 两次确认分别代表什么
 
-### 1.1 同步处理拖垮上游回调
+示例约定发送方接受 `202 Accepted`，遇到超时或 `503` 会按有限次数重新投递。FastAPI 在 Redis 确认写入后返回 `202`，此时订单可能仍是待支付状态。要求特定响应正文或只认可 `200` 的渠道需要单独适配。
 
-第三方平台的回调超时普遍很短，例如常见支付与 SaaS 平台大多在 3～5 秒内等不到 2xx 就会判定投递失败。只要你在请求线程里做了写多表、发邮件、调内部 RPC 这类慢操作，响应时间稍有抖动就会触发上游重试。
-
-重试并不是救命稻草，而是放大器。假设正常回调是 50 QPS，一次 4 秒慢查询让上游全部判定超时，三分钟后首轮重试叠加新流量就会飙到 150 QPS，紧接着数据库连接池、Worker 协程和上游限流配额会被连锁击穿。
-
-### 1.2 验签失败与重放攻击风险
-
-另一个常见事故出在签名校验环节。不少同事习惯直接用 Pydantic 模型接参数，再把模型 `model_dump_json()` 转回字符串去算 HMAC，结果因为字段顺序、浮点数精度或空格差异导致验签全军覆没，最后为了赶上线干脆临时关掉验签。
-
-没有时间戳窗口保护同样危险。即使签名算法本身可靠，攻击者只要抓到一次合法的「支付成功」回调包，在十分钟后原样重放，缺乏时间窗校验与幂等表拦截的接口就会再次触发发货或加积分逻辑。
-
-### 1.3 架构目标与核心SLA指标
-
-重构前我先和业务方敲定了硬指标，避免设计过度或关键边界漏防。接收端只有一个职责：快速确认来源合法、确保事件安全落盘、立即返回成功回执；所有业务副作用全部下沉到后台 Worker。
-
-具体来看，网关到接收端 P99 延迟控制在 50ms 以内，单实例稳定承接 800 QPS 突发流量；上游合法回调绝不因下游 DB 抖动而丢失，允许最终一致性延迟在 2 秒内；重复投递 100 次仍保证业务副作用只执行一次。
-
-## 二、全链路异步解耦架构与数据流设计
-
-把接收与处理拆开之后，整条链路变成了一条清晰的流水线。入口层越薄，抗冲击能力就越强；中间缓冲层越可靠，下游维护窗口就越从容。
+消费者从 Redis Stream 读取消息，将已验证的事件保存到 MySQL 收件表。只有事务提交后才向消费组发送 `XACK`。从这一步起，即使删除对应的流记录，数据库任务仍有足够的信息继续处理付款。
 
 ```mermaid
-flowchart LR
-    A[上游Webhook] --> B[Nginx限流与透传]
-    B --> C[FastAPI验签接收端]
-    C -->|202 Accepted| A
-    C -->|XADD| D[(Redis Stream)]
-    C -.->|Redis故障降级| E[(本地WAL文件)]
-    D --> F[Async Worker组]
-    F --> G[(MySQL幂等状态表)]
-    F --> H[核心业务处理器]
-    F -->|超限隔离| I[(DLQ死信队列)]
+flowchart TD
+    A[支付平台] -->|签名请求| B[FastAPI 校验]
+    B -->|XADD| C[Redis Stream]
+    C -->|写入确认| B
+    B -->|202| A
+    C -->|XREADGROUP| D[接收消费者]
+    D -->|事务写入| E[MySQL 收件表]
+    D -->|提交后 XACK| C
+    E -->|到期扫描| F[业务执行器]
+    F -->|同一事务| G[订单与发件表]
+    F -->|更新状态| E
 ```
 
-### 2.1 三层职责切分与边界约束
+这里有两个独立的后台任务。接收消费者负责把消息转入数据库，业务执行器负责处理到期记录。前者不依赖订单接口的响应，后者不需要持有 Redis 消息直到业务结束。
 
-接入层由 Nginx 和 FastAPI 组成，只做请求体大小限制、基础速率防护、原始字节 HMAC 验签、时间戳校验以及构造标准信封写入 Redis Stream。这层不依赖任何 MySQL 业务连接，即使主库切主或锁表也能照常接单。
+如果接收端本来就允许依赖数据库，也可以直接提交收件表后应答，省去流与数据库之间的转交步骤。引入 Redis 的理由是允许数据库短暂停写期间继续接收，代价是增加一个需要管理容量和持久性的存储层。
 
-缓冲层采用 Redis Stream 配合开启 AOF 每秒刷盘（`appendfsync everysec`），既支持多副本消费者组负载均衡，又能通过 Pending 列表追踪未 ACK 的在途消息。消费层则是一组独立部署的无状态 Worker，专门负责查重抢锁、执行业务与退避重试。
+### 超时怎样改变请求量
 
-| 对比维度 | 同步直处理 | Redis Stream 异步入队 | 网关直写 RabbitMQ/Kafka |
-| --- | --- | --- | --- |
-| 接口 P99 延迟 | 300ms～5000ms | 10ms～35ms | 15ms～45ms |
-| 抗下游抖动能力 | 极弱，直接雪崩 | 强，可扛数分钟中断 | 很强，磁盘持久缓冲 |
-| 验签灵活性 | 高，应用层可控 | 高，FastAPI 统一处理 | 低，需写网关插件 |
-| 运维复杂度 | 低 | 中低，复用现有 Redis | 高，需维护重型 MQ 集群 |
-| 适用并发量级 | < 50 QPS | 50～5000 QPS | > 5000 QPS |
+假设连续十秒每秒产生五十条新事件，每条首次请求都超时，发送方在首次发送四秒后仅重发一次。忽略网络抖动，前四秒每秒五十次请求，接下来六秒每秒一百次，最后四秒每秒五十次。
 
-中小团队在 5000 QPS 以下优先选 Redis Stream 性价比最高。它不用额外部署 Kafka 或 RabbitMQ 集群，排查消息积压只需要一条 `XPENDING` 命令，团队上手成本非常低。
+整个区间共有五百个不同事件、一千次请求。若首次写入已经成功，仅响应丢失，队列也会接收一千条记录。因此入口按投递次数估算负载，订单处理量则按不同付款笔数估算，两者不能直接互换。
 
-### 2.2 响应状态码约定与语义
+超时预算从发送方开始计时。假设总期限为三秒，上传和代理转发占去八百毫秒，回程预留两百毫秒，则应用最多剩两秒。连接池排队、建立连接、写入及客户端内部重试都要计入这两秒。
 
-Webhook 的 HTTP 状态码直接决定上游会不会重试，因此绝对不能笼统返回 `200 OK` 或 `500`。我们按职责边界把状态码严格固定下来，避免上游因为误判而无限重推。
+## 二、签名协议与原始报文校验
 
-签名错误或时间戳超窗返回 `401 Unauthorized` 并记录安全告警；请求体超过限制返回 `413 Payload Too Large`；JSON 结构损坏或缺少事件 ID 返回 `400 Bad Request`；验证通过并成功入队返回 `202 Accepted`。只有 Redis 与降级落盘同时失败时才返回 `503 Service Unavailable`，提示上游按退避策略重推。
+### 固定签名输入的字节
 
-## 三、原始字节流验签与防重放安全实现
+以下采用自定义测试协议，路由 `/webhooks/demo` 只服务一个商户。协议规定正文为未压缩的 UTF-8 JSON，时间戳为十位十进制 Unix 秒，签名输入依次为时间戳原文、一个英文句点和请求体字节。
 
-验签是整个接收器的第一道闸门，哪怕多写一个字节解析错误都会导致正常流量大面积拒收。最稳妥的铁律是：验签函数只吃 `bytes`，不吃 `dict` 或 Pydantic 对象。
+签名算法为 HMAC-SHA256。签名头 `X-Webhook-Signature` 由固定前缀 `sha256=` 和六十四位小写十六进制摘要组成。时间戳来自 `X-Webhook-Timestamp`。实际渠道若签署路径、查询串或规范化字段，必须按对应规则构造输入。
 
-### 3.1 原始字节避开反序列化
-
-在 FastAPI 里必须通过 `await request.body()` 获取原始请求体字节流。FastAPI 会把第一次读取的 body 缓存在 `request._body` 属性里，后续依赖或路由如果再次读取不会报流已耗尽。
-
-同时要提醒一点：如果反向代理层配置了自动解压或重写 JSON 字段，或者中间网关插入了额外的追踪属性，到达 FastAPI 的字节序就会与上游签名时不一致。因此 Nginx 层必须原样转发请求体，不要开启任何 body 改写指令。
-
-### 3.2 恒定比对与时间戳窗口
-
-拿到原始字节后，先解析签名头与时间戳头，计算 `abs(now - ts)` 是否落在允许窗口内。生产环境我一般把窗口设为 300 秒：既能兼容不同机房之间轻微的 NTP 时钟漂移，又能把重放攻击的有效期压到足够短。
-
-拼接待签串时通常采用 `f"{timestamp}.".encode() + raw_body` 这种带分隔符的形式，避免时间戳尾部数字和正文开头数字产生拼接歧义。比对摘要必须使用 `hmac.compare_digest`，绝对不能用 `==`，防止攻击者通过响应耗时差异逐字节测出合法签名。
-
-### 3.3 多密钥轮换与双签兼容
-
-安全合规要求每 90 天轮换一次 Webhook Secret，如果只配置单个字符串密钥，切换瞬间的在途回调必然大面积验签失败。正确做法是支持一个有序密钥列表 `secrets`，按主密钥优先、旧密钥兜底的顺序逐个比对。
+例如 `{"a":1}` 和 `{"a": 1}` 解析后得到相同对象，但第二段在冒号后多了一个空格。若发送方签署第一段，代理转发第二段，使用原签名就无法通过校验。末尾换行同样属于正文的一部分。
 
 ```python
-import hashlib, hmac, time
-from fastapi import HTTPException, status
+import hmac
+import re
+import time
+from fastapi import FastAPI, HTTPException, Request
 
-def verify_signature(
-    raw: bytes, ts_str: str, sig: str, secrets: list[str], skew: int = 300
-) -> None:
-    if not ts_str.isdigit() or abs(int(time.time()) - int(ts_str)) > skew:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid ts")
-    msg = f"{ts_str}.".encode() + raw
-    clean = sig.removeprefix("sha256=").lower()
-    ok = any(
-        hmac.compare_digest(
-            hmac.new(k.encode(), msg, hashlib.sha256).hexdigest(), clean
-        )
-        for k in secrets
-    )
-    if not ok:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad sig")
+def verify(raw: bytes, ts: str, sig: str, keys: tuple[bytes, ...], now: int):
+    if not re.fullmatch(r'[0-9]{10}', ts):
+        raise HTTPException(403, 'invalid signature')
+    if abs(now - int(ts)) > 300 or not re.fullmatch('sha256=[0-9a-f]{64}', sig):
+        raise HTTPException(403, 'invalid signature')
+    data = ts.encode('ascii') + b'.' + raw
+    valid = False
+    for key in keys:
+        mac = hmac.digest(key, data, 'sha256').hex()
+        valid |= hmac.compare_digest(mac, sig[7:])
+    if not valid:
+        raise HTTPException(403, 'invalid signature')
 ```
 
-密钥轮换时先在配置里追加新密钥并让上游启用新密钥签名，观察旧密钥命中率连续 24 小时归零后，再把旧密钥从列表移除，整个过程零中断。
+先限制时间戳字符集与长度，再执行整数转换，可以明确拒绝毫秒时间戳、正负号和非 ASCII 数字。摘要使用标准库的恒定时间比较函数；这项性质只针对比较操作，不代表整个请求的耗时固定。
 
-Nginx 入口层也要做好第一道保护，限制最大请求体为 1MB，并基于来源 IP 或租户路径做突发限流，把畸形大包挡在 Python 进程之外。
+密钥以字节形式传入。渠道若提供经过 Base64 编码的密钥，是否先解码取决于协议。启动时应拒绝空密钥、空列表以及错误的编码配置，避免把配置错误推迟到首次请求时才暴露。
 
-```nginx
-limit_req_zone $binary_remote_addr zone=wh_limit:10m rate=100r/s;
+### 时间窗口与重复投递
 
-location /webhooks/ {
-    limit_req zone=wh_limit burst=200 nodelay;
-    client_max_body_size 1m;
-    proxy_buffering on;
-    proxy_request_buffering on;
-    proxy_connect_timeout 2s;
-    proxy_read_timeout 5s;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_pass http://fastapi_webhook_pool;
-}
-```
+示例取绝对时差不超过三百秒，恰好相差三百秒仍在窗口内。时间戳也参与签名，单独替换时间戳不能让旧报文重新有效。窗口内的相同报文仍可多次通过，重复处理由事件唯一键约束。
 
-这里专门开启了 `proxy_request_buffering on`，让 Nginx 负责慢连接客户端的接收缓冲，避免慢速上传攻击把 FastAPI 的 uvicorn Worker 拖死在读取 socket 阶段。
+发送方若每次重试都重新签名，时间戳表示本次投递时间，付款时间则属于业务字段。发送方若始终复用首次签名，超过窗口的正常重投也会被拒绝，需要另行约定补查接口或重新签发方式。
 
-## 四、FastAPI接收端与快速响应设计
+轮换期间可先让接收端加载新旧两把密钥，再切换发送端。旧密钥的停用时间取决于在途请求期限和重签方式。密钥疑似泄露时应按撤销流程处理，不能仅依据旧密钥的命中比例决定是否继续接受。
 
-验签通过之后，接收端要尽快把请求转换成结构统一的事件信封，压入队列并返回一个轻量的确认响应。这一层写得越克制，线上稳定性就越高。
+### 限制请求体与重复头
 
-### 4.1 依赖注入与异常收敛
+在调用 `await request.body()` 前，反向代理需要限制实际接收的字节数。例如在对应的 Nginx 路由设置 `client_max_body_size 64k`，并限制直接访问应用端口。只检查 `Content-Length` 无法覆盖没有该头的请求。
 
-我们可以把租户配置读取、IP 白名单、验签和体积检查放进 FastAPI 的 `Depends` 依赖里，路由主体只关心信封封装与入队。不同渠道（如支付渠道、物流渠道）的签名头名称可能不一样，通过适配器字典映射到统一结构即可。
+`proxy_request_buffering on` 让代理先接收请求体，再向应用转发。它与控制响应缓冲的 `proxy_buffering` 作用不同。代理缓存区、临时磁盘和上传超时也需要按允许的并发上传量配置。
 
-对于非预期异常，全局异常处理器只返回简洁的错误码和 `trace_id`，绝不把堆栈、密钥片段或内部 Redis 地址吐给外部调用方。同时所有日志必须输出结构化 JSON，方便在 Loki 或 SLS 里按 `event_id` 串起完整轨迹。
+同名签名头如果出现两次，不同组件可能分别选取首值和末值。测试协议要求每个签名相关头只出现一次。代理若将多个值合并为逗号分隔的字符串，也会因格式不符而被拒绝。
 
-```python
-import hashlib, time
-from fastapi import APIRouter, Header, Request
+## 三、接收路由与事件字段约束
 
-router = APIRouter(prefix="/webhooks")
+### 从签名正文提取事件号
 
-@router.post("/{provider}", status_code=202)
-async def receive(
-    provider: str, req: Request,
-    ts: str = Header(..., alias="X-Webhook-Timestamp"),
-    sig: str = Header(..., alias="X-Webhook-Signature"),
-    eid: str | None = Header(None, alias="X-Event-Id"),
-):
-    raw = await req.body()
-    verify_signature(raw, ts, sig, req.app.state.secrets[provider])
-    k = f"{provider}:{eid or hashlib.sha256(raw).hexdigest()}"
-    env = {"p": provider, "k": k, "t": str(int(time.time()*1000)), "body": raw.decode()}
-    mid = await req.app.state.redis.xadd("stream:webhook:events", env, maxlen=200000, approximate=True)
-    return {"ok": True, "id": mid}
-```
-
-留意 `xadd` 里的 `maxlen=200000, approximate=True` 参数：它能防止 Worker 长时间宕机时 Redis 内存被打爆。如果业务要求极高可靠性且单条报文平均 2KB，20 万条大约占 400MB 内存，足以覆盖数小时积压并触发告警介入。
-
-### 4.2 入队失败与本地降级
-
-虽然 Redis 主从切换通常只需要几秒，但如果刚好在切换窗口拒绝了上游请求，就可能触发对方批量退避甚至放弃投递。我建议在 `xadd` 外包一层 `try/except`，当 Redis 超时（超过 300ms）时，把信封追加写到本地挂载盘的 `wal-YYYYMMDD.jsonl` 文件里，并附带 `fsync` 保证落盘。
-
-同时启动一个轻量告警协程把降级计数器上报给 Prometheus，只要 `webhook_wal_fallback_total > 0` 就立即发钉钉或企业微信。待 Redis 恢复后，由运维脚本或后台协程按行回放 WAL 文件到 Stream，依赖下游幂等表无需担心重复投递。
-
-| 配置参数 | 常见默认值 | 生产推荐值 | 设定依据 |
-| --- | --- | --- | --- |
-| 验签时间窗 `max_skew` | 无限制或 1800s | 300s | 兼顾 NTP 漂移与防重放安全 |
-| 请求体上限 | 无限制或 10MB | 1MB | 覆盖绝大多数 JSON 回调并防 OOM |
-| Redis XADD 超时 | 5s | 300ms | 快速失败，不拖累接收端协程池 |
-| Stream 近似上限 | 无上限 | 200000 条 | 防止长期积压打爆 Redis 内存 |
-| 降级 WAL 保留天数 | 无 | 7 天 | 为故障回补与审计留出充足窗口 |
-
-## 五、幂等键设计与数据库防重表结构
-
-异步入队解决了吞吐与抗抖动，但「至少一次」投递模型必然带来重复消息：上游超时会重发，Worker 处理完但 ACK 前崩溃也会重投。想让业务副作用严格执行一次，必须靠严密的幂等设计兜底。
-
-### 5.1 幂等键与哈希归一化
-
-首选上游提供的全局唯一事件 ID（如 `X-Event-Id` 或 JSON 里的 `event_id`），前面拼上渠道前缀防止不同平台 ID 撞车，形成 `provider:event_id`。同一事件的多次重推通常携带相同 ID，但要小心部分老牌渠道每次重发都会生成新 `request_id`，这时必须改用「业务单号 + 事件类型 + 状态版本」组合键。
-
-如果上游既不给稳定事件 ID 也没有明确版本号，只能退而求其次对原始字节计算 SHA-256。此时要注意排除类似 `sent_at`、`retry_count` 这类每次重试都会变的字段，只对核心业务子字段做键名排序后的规范化 JSON 再哈希。
-
-### 5.2 状态机驱动并发防重
-
-很多人防重只用 Redis `SETNX` 设个 24 小时 TTL，结果上线两周后遇到两个大问题：一是业务执行一半进程崩溃，锁没释放或已释放导致状态不一致；二是上游隔了三天发起人工补推，Redis 键已经过期，结果重复入账。
-
-我的做法是直接把幂等状态落在 MySQL 里，配合唯一索引做硬约束，并用 `status` 状态机区分 `processing`、`succeeded`、`failed`、`dead` 四种终态与中间态，同时加一个 `lease_until` 租约时间解决 Worker 意外挂死的问题。
-
-```sql
-CREATE TABLE webhook_events (
-  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  idem_key VARCHAR(128) NOT NULL,
-  provider VARCHAR(32) NOT NULL,
-  event_type VARCHAR(64) NOT NULL DEFAULT '',
-  status ENUM('processing','succeeded','failed','dead') NOT NULL,
-  retry_count TINYINT UNSIGNED NOT NULL DEFAULT 0,
-  lease_until DATETIME(3) NOT NULL,
-  payload JSON NOT NULL,
-  last_error VARCHAR(512) NOT NULL DEFAULT '',
-  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
-    ON UPDATE CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (id),
-  UNIQUE KEY uk_idem_key (idem_key),
-  KEY idx_status_lease (status, lease_until)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-```
-
-Worker 抢单时先执行 `INSERT IGNORE` 写入 `processing` 状态并设置 60 秒租约；若受影响行数为 1 说明首次认领成功。若受影响行数为 0，则再查该记录：如果是 `succeeded` 直接 `XACK` 跳过；如果是 `failed` 且到达重试时间，或 `processing` 但 `lease_until` 已过期，则用带条件的 `UPDATE ... WHERE id=? AND status=? AND lease_until=?` 乐观抢占执行权。
-
-下面是一个进入 Stream 与落库后的标准事件信封示例，保留完整原始 JSON 便于排查字段变更与人工重放：
+假设商户仅接收人民币整笔付款，每个订单只允许一笔成功交易。事件号标识一次通知所描述的事实，交易号标识渠道侧付款，订单号标识商户侧应收款。三个编号的唯一范围不同。
 
 ```json
 {
-  "provider": "stripe_like",
-  "idem_key": "stripe_like:evt_9f2a1c80b4",
+  "event_id": "evt_17",
   "event_type": "payment.succeeded",
-  "received_at": 1766654400123,
-  "attempt": 1,
-  "payload": {
-    "order_no": "ORD202612250081",
-    "amount_cent": 19900,
-    "currency": "CNY",
-    "paid_at": "2026-12-25T10:00:00Z"
-  }
+  "payment_id": "pay_42",
+  "order_no": "ord_8",
+  "amount_cent": 19900,
+  "currency": "CNY"
 }
 ```
 
-对于不同团队的防重选型，可以用下面这张表快速对比：
+金额以分表示，`19900` 对应人民币一百九十九元。协议不接收浮点数、数字字符串或布尔值。即使签名有效，付款金额也需要与本地订单应付金额核对，不能直接把通知金额写成订单应付金额。
 
-| 防重方案 | 强一致性 | 防跨天重推 | 吞吐上限 | 主要短板 |
-| --- | --- | --- | --- | --- |
-| 纯 Redis SETNX | 弱（主从切换丢键） | 差（受 TTL 限制） | 极高（> 5 万/s） | 无法与业务事务原子绑定 |
-| 纯 MySQL 唯一索引 | 强（InnoDB ACID） | 强（按需归档 90 天） | 中（约 3000～8000/s） | 高峰期索引写放大 |
-| Redis 预过滤 + MySQL 终态 | 强（DB 兜底） | 强 | 很高 | 代码多一层缓存判断 |
-
-当单库写入压力小于 3000 QPS 时，直接上 MySQL 唯一索引最简单可靠；如果遇到突发秒杀回调，可以在 Worker 抢单前加一层 10 分钟 TTL 的 Redis `EXISTS` 快速跳过已确认成功的重复包，把热重复流量挡在数据库之外。
-
-## 六、异步Worker消费与退避重试机制
-
-接收到事件只是前半场，真正保证数据最终一致的是消费层。Worker 必须默认假设网络随时会断、数据库会偶尔死锁、外部通知接口会间歇返回 502。
-
-### 6.1 消费者组与消息认领
-
-每个业务环境创建一个固定消费者组（例如 `cg:webhook`），多个 Worker 容器使用各自唯一的 `consumer_name`（如 `pod名-pid`）调用 `XREADGROUP` 阻塞拉取。读取参数设为 `count=16, block=2000`，既减少网络往返又避免长时间空转。
-
-处理完一条并把 `webhook_events.status` 更新为 `succeeded` 后，再调用 `XACK` 确认。如果某个 Worker 被 K8s OOM Kill，它未 ACK 的消息会留在 Pending 列表里，由另一个后台扫尾任务通过 `XAUTOCLAIM` 自动认领超过 90 秒未确认的消息，保证不会成为永远卡死的孤儿消息。
+以下片段按顺序组合，使用 Python 3.11、FastAPI 和 Pydantic 2。字段列表采用封闭模式，出现未知字段直接拒绝，适用于双方能同步管理版本的协议。允许新增可选字段的渠道需要调整兼容策略。
 
 ```python
-import asyncio, random
+import json
+from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field
 
-async def run_worker(redis, group: str, consumer: str, cfg: dict):
-    stream = cfg["stream"]
-    while True:
-        res = await redis.xreadgroup(
-            group, consumer, {stream: ">"}, count=16, block=2000
-        )
-        if not res:
-            await reclaim_stale(redis, stream, group, consumer, cfg)
-            continue
-        for _, entries in res:
-            for msg_id, fields in entries:
-                await handle_one(redis, stream, group, msg_id, fields, cfg)
+Code = Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
 
-def next_delay(attempt: int, base: int = 5, cap: int = 600) -> float:
-    raw = min(cap, base * (2 ** (attempt - 1)))
-    return round(raw * random.uniform(0.7, 1.3), 2)
+class Payment(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    event_id: Code
+    event_type: Literal['payment.succeeded']
+    payment_id: Code
+    order_no: Code
+    amount_cent: int = Field(gt=0, le=10**12)
+    currency: Literal['CNY']
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate field')
+    return obj
 ```
 
-上面 `next_delay` 里专门引入了 `0.7～1.3` 的随机抖动。上游大面积恢复时，成百上千条失败事件如果全都在整整 60 秒后同时重试，会把刚喘过气来的下游接口再次打趴；加了抖动就能把重试峰值平滑铺开。
+默认的 JSON 对象解析可能保留重复键的最后一个值。通过 `object_pairs_hook` 在构造对象时检查字段数量，可以在订单号、交易号等字段产生歧义时拒收，而不依赖两个组件碰巧采用相同的取值规则。
 
-### 6.2 指数退避与死信隔离
+### 组织验签与解析顺序
 
-并不是所有异常都值得重试。我们把错误明确分成两类：第一类是**可重试瞬时错误**，例如数据库连接超时、死锁、HTTP 429 或 5xx，按指数退避策略延迟重投；第二类是**不可重试永久错误**，例如业务 JSON 缺关键字段、金额负数、订单不存在且上游约定不再补建，直接标记为 `dead` 并推入死信队列。
+路由只接收 `Request`，不声明自动解析的请求体模型。验签前保持字节不变，验签后再进行字符解码和字段验证。读取请求流的中间件必须向后续处理器提供完整正文，不能假定任意请求对象共享缓存。
 
-```yaml
-webhook_worker:
-  stream: "stream:webhook:events"
-  dlq_stream: "stream:webhook:dlq"
-  consumer_group: "cg:webhook"
-  batch_size: 16
-  block_ms: 2000
-  claim_idle_ms: 90000
-  lease_seconds: 60
-  max_attempts: 6
-  backoff_base_seconds: 5
-  backoff_cap_seconds: 600
-  retry_schedule_hint: [5, 10, 20, 40, 80, 160]
+```python
+def parse(req: Request, raw: bytes) -> Payment:
+    def single(name):
+        values = req.headers.getlist(name)
+        if len(values) != 1:
+            raise HTTPException(403, 'invalid signature')
+        return values[0]
+
+    ts = single('X-Webhook-Timestamp')
+    sig = single('X-Webhook-Signature')
+    verify(raw, ts, sig, req.app.state.keys, int(time.time()))
+    try:
+        obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
+        return Payment.model_validate(obj)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, 'invalid event') from None
 ```
 
-如果把 `max_attempts` 设为 6、基数 5 秒，总重试覆盖大约 5 分钟（算上抖动与队列等待通常在 6～12 分钟）。这个窗口足够扛过数据库主从切换与常规发布滚动；超过 6 次仍失败说明大概率是代码 Bug 或脏数据，继续重试只会空耗资源，不如立刻落入死信队列 `stream:webhook:dlq` 等待人工定位。
+`app.state.keys` 保存该路由专属的密钥元组，`app.state.redis` 保存 `redis.asyncio.Redis` 客户端。两者在应用生命周期启动阶段初始化，关闭阶段释放连接池。以下路由省略密钥加载与连接配置。
 
-| 重试策略 | 计算公式 | 抗惊群能力 | 故障恢复及时性 | 适用场景 |
-| --- | --- | --- | --- | --- |
-| 固定间隔 | `T = c` | 差 | 一般 | 内部局域网偶发抖动 |
-| 线性退避 | `T = c * n` | 中 | 较好 | 轻度限流与连接池抖动 |
-| 指数退避 + 抖动 | `min(cap, base * 2^(n-1)) * U(0.7,1.3)` | 强 | 强 | 生产 Webhook 默认首选 |
+```python
+import asyncio
+from redis.exceptions import RedisError
 
-注意不要在 Worker 协程里直接 `await asyncio.sleep(160)` 阻塞等待重试！长 sleep 会把消息死死钉在内存里，一旦容器重启就丢进度。正确做法是写入延迟有序集合 `zset:webhook:retry`（score 为下次执行时间戳），再由轻量调度器每 500ms 原子捞出到期消息重新 `XADD` 回主队列。
+app = FastAPI()
+STREAM = 'wh:payments'
 
-## 七、可观测性建设与重放回补运维工具
+@app.post('/webhooks/demo', status_code=202)
+async def receive(req: Request):
+    media = req.headers.get('content-type', '').split(';')[0].strip()
+    if media.lower() != 'application/json' or 'content-encoding' in req.headers:
+        raise HTTPException(415, 'unsupported representation')
+    raw = await req.body()
+    event = parse(req, raw)
+    fields = {'source': 'demo', 'body': raw, 'event_id': event.event_id}
+    try:
+        async with asyncio.timeout(1):
+            await req.app.state.redis.xadd(STREAM, fields)
+    except (RedisError, TimeoutError):
+        raise HTTPException(503, 'queue unavailable') from None
+    return {'accepted': True}
+```
 
-没有监控的异步队列就是一个黑盒。上线后最怕的不是报错，而是队列静默堆积了三小时、业务方跑到群里问「为什么今天下午的订单全没回调」，你才发现 Worker 早已卡死。
+一秒期限只覆盖入队操作。取消等待不能撤销已经送到 Redis 的命令，因此返回 `503` 可能对应未写入，也可能对应已写入但未收到答复。两种情况都允许发送方以相同事件号再次投递。
 
-### 7.1 核心指标与告警阈值
+| 响应 | 示例中的触发条件 | 发送端可采取的动作 |
+| --- | --- | --- |
+| 202 | 收到流写入确认 | 停止本次自动投递 |
+| 400 | 正文解码或字段校验失败 | 修正事件格式并按协议重新签名 |
+| 403 | 签名头、摘要或时间窗口不符 | 核对时钟、密钥版本与签名输入 |
+| 413 | 代理拒绝超限请求 | 缩减正文或协商容量限制 |
+| 415 | 媒体类型不符或带有内容编码 | 按约定发送未压缩 JSON |
+| 503 | 入队失败或结果未知 | 保留事件号并延迟重投 |
 
-我在线上只盯着 5 个核心指标，全部挂进 Grafana 看板并配好企业微信告警：
+多商户部署时，路由配置应同时确定密钥集合、渠道和商户范围。不能先从未经验证的正文选择订单所属商户，再用所有商户共享的密钥列表验证。否则签名通过也不能证明请求具有操作目标订单的权限。
 
-1. `webhook_ingest_total{provider, result}`：按渠道与结果统计接收量，用于第一时间发现验签失败率异常飙升（往往意味着上游轮换了密钥忘了通知我们）。
-2. `webhook_ingest_latency_ms`：接收端 P99 耗时，超过 100ms 触发警告，超过 300ms 触发严重告警。
-3. `webhook_stream_lag`：消费者组未处理积压数，连续 3 分钟大于 1000 或持续单调上涨立即告警。
-4. `webhook_event_duration_ms`：单条业务消费耗时，防止某次发版引入慢 SQL 把吞吐拖垮。
-5. `webhook_dlq_total`：死信新增数，只要大于 0 就推通知给值班人，哪怕只有一条也要弄清原因。
+## 四、队列容量与消息接管条件
 
-### 7.2 死信巡检与重放脚本
+### 估算积压与排空时间
 
-排障和联调时，千万别手工去改线上数据库或盲猜签名。平时就把死信查看、单条重放与带合法签名的模拟发包写成固定运维命令，凌晨救火能省下至少二十分钟。
+假设入口稳定写入每秒二百条，接收消费者停机十分钟，初始没有积压。期间新增 `200 × 600 = 120000` 条。按每条正文恰好两千零四十八字节计算，正文合计为 `234.375 MiB`。
+
+这个数字不含流字段名、索引、待确认列表、复制缓冲和内存分配开销。容量测试可在独立实例写入固定数量的样本，分别记录写入前后的 `MEMORY USAGE wh:payments` 和实例内存，再建立消费组重复测量。
+
+恢复后假设每秒可以提交五百条收件记录，入口仍为每秒二百条。净排空速度为每秒三百条，清空十二万条需要四百秒。若消费能力只恢复到每秒二百条，积压不会继续增长，也不会减少。
+
+数据库收件表是第二处可能积压的位置。若每秒转入五百条而订单执行器每秒只处理三百条，流积压下降期间，收件表每秒仍新增两百条待处理任务。恢复时间应分别估算。
+
+### 写入成功的持久性限制
+
+Redis 返回流记录编号表示命令已经执行。启用 AOF 并采用 `appendfsync everysec` 时，命令返回与磁盘同步之间仍有间隔。异步复制也允许主节点确认后、副本收到更新前发生故障切换。
+
+若协议要求接收回执必须以数据库持久提交为依据，就需要调整路由顺序，在返回成功前写入收件表，并按故障模型配置数据库刷盘与复制。单纯增加消费者数量不能改变回执之前的持久性条件。
+
+本地文件只能在具备持久卷、完整记录边界、同步写入、回放进度及故障接管机制时承担额外的接收职责。临时目录中的追加文件可能随容器销毁而消失，因此示例入队失败直接返回服务不可用。
+
+### 消费组与超时认领
+
+以下命令按 Redis 7 的行为说明。首次创建消费组时从 `0-0` 开始，可覆盖建组前已经存在的记录。若指定 `$`，起点是建组时的流末尾，早于该位置的记录不会作为新消息交给此组。
 
 ```bash
-# 1. 查看主队列积压与消费者组详情
-redis-cli XINFO GROUPS stream:webhook:events
-
-# 2. 查看最近 5 条死信记录
-redis-cli XREVRANGE stream:webhook:dlq + - COUNT 5
-
-# 3. 带真实 HMAC 签名本地联调发包
-TS=$(date +%s)
-BODY='{"event_id":"evt_test_001","order_no":"ORD001"}'
-SIG=$(printf "%s.%s" "$TS" "$BODY" | openssl dgst -sha256 -hmac "$WH_SECRET" -hex | awk '{print $2}')
-curl -i -X POST http://127.0.0.1:8000/webhooks/stripe_like \
-  -H "Content-Type: application/json" -H "X-Webhook-Timestamp: $TS" \
-  -H "X-Webhook-Signature: sha256=$SIG" -d "$BODY"
+redis-cli XGROUP CREATE wh:payments inbox 0-0 MKSTREAM
+redis-cli XREADGROUP GROUP inbox worker-a COUNT 8 BLOCK 2000 STREAMS wh:payments '>'
+redis-cli XPENDING wh:payments inbox - + 10
+redis-cli XAUTOCLAIM wh:payments inbox worker-b 90000 0-0 COUNT 8
+redis-cli XINFO GROUPS wh:payments
 ```
 
-批量重放死信前，务必先确认引发失败的 Bug 已经修复上线，并先挑 1 条测试重放看业务表和幂等表状态是否正常，确认无误再按每次 50 条的节奏分批回灌主队列，防止瞬间把下游数据库再次打满。
+`>` 请求尚未投递给该组的新消息。已交给某个消费者但未确认的记录进入待确认列表。其他消费者只读取新消息时，这些记录不会因原进程退出而自动重新出现。
 
-## 八、六个高频坑与上线前检查清单
+认领任务应独立定期运行，不能仅在新消息读取超时时扫描。每轮把 `XAUTOCLAIM` 返回的游标作为下一次起点，直到游标回到 `0-0`。某一页返回空列表并不一定说明扫描结束。
 
-前面把完整链路拆了一遍，最后汇总我在线上真实踩过、也最容易被新人忽视的六个坑，以及每次上线前的核对清单。
+假设每批八条依次落库，每条最慢五秒，则最后一条可能在读取四十秒后才完成。示例以九十秒空闲时间认领，给批内等待留出余量。超过阈值不代表原消费者已终止，两个进程仍可能同时提交同一事件。
 
-### 8.1 最易踩的六个高频坑
+`XACK` 只移除当前组的待确认项，不会删除流正文。反过来，按固定长度裁剪流可能删除尚未处理的正文。Redis 7 的认领结果中若出现已删除编号，需要从保存的事件清单或渠道查询接口补查。
 
-| 编号 | 高频坑现象 | 真实根因 | 修复与规避方案 |
-| --- | --- | --- | --- |
-| 1 | 正式环境验签全失败，本地单测却全过 | Pydantic 反序列化后再序列化改变了键序和空格 | 一律用 `await request.body()` 原始字节参与 HMAC |
-| 2 | 上游轮换密钥后突发大量 401 告警 | 代码只支持单个 `secret` 字符串，无法平滑过渡 | 配置改为 `secrets` 列表，新旧并存 24 小时后摘除 |
-| 3 | 同一笔支付回调重复触发了两次发货 | 仅靠 Redis `SETNX`，TTL 过期或主从切换丢失 | 引入 MySQL 唯一索引 + 状态机作为最终幂等真相源 |
-| 4 | Worker 被 K8s 重启后大量消息永久卡住 | 未开启 `XAUTOCLAIM` 认领 Pending 列表超时消息 | 定期认领 idle 超过 90 秒的消息并配合 `lease_until` |
-| 5 | 故障恢复瞬间下游 DB 再次被打挂 | 固定间隔重试无抖动，引发集体惊群 | 采用指数退避 + `0.7～1.3` 随机抖动 + ZSET 延迟队列 |
-| 6 | 收到一条脏数据让整个队列阻塞报错 | 把不可重试格式错误也扔回主队列反复重试 | 严格区分瞬时错误与永久错误，后者直入 DLQ 并告警 |
+清理时可为每组取最早待确认编号和最后投递编号中的较小值，没有待确认项则取最后投递编号。所有组再取最小值作为保守边界，仅裁剪严格早于边界且超过保留期的记录。建组与回退游标操作需要和清理协调。
 
-### 8.2 上线前逐项检查清单
+## 五、收件表与订单事务的幂等约束
 
-上线前逐项打勾，能提前拦掉九成以上的低级事故：
+### 区分投递与业务身份
 
-- [ ] **原始字节验签**：确认路由函数使用 `request.body()` 验签，且反代层未改写 JSON 请求体。
-- [ ] **恒定时间比对与时间窗**：确认使用 `hmac.compare_digest`，时间窗设为 300 秒，且支持多密钥轮换。
-- [ ] **体积与速率限制**：确认 Nginx 配置了 `client_max_body_size 1m` 与 `limit_req` 防护。
-- [ ] **状态码语义对齐**：验签失败 401、入队成功 202、双写失败 503，绝不盲目返回 200。
-- [ ] **幂等键唯一且稳定**：确认使用 `provider:event_id` 建唯一索引，并覆盖至少 90 天历史数据。
-- [ ] **Worker 租约与认领**：确认 `lease_until` 与 `XAUTOCLAIM` 阈值错开（租约 60s，认领 90s）。
-- [ ] **指数退避与死信隔离**：确认延迟重试使用 Redis ZSET 而非内存 `sleep`，且 `dlq_stream` 已挂告警。
-- [ ] **WAL 降级与演练**：在预发环境模拟停掉 Redis 30 秒，验证本地 WAL 写入与恢复回放无丢失。
-- [ ] **监控与重放演练**：确认 Grafana 已显示接收量、P99、Stream 积压、DLQ 曲线，并跑通一次联调发包命令。
+假设首次投递事件 `evt_17` 后发生超时，平台以同一事件号重新发送。两条流记录的编号不同，收件表却只需要保存一条。若渠道另发事件 `evt_18` 描述同一笔 `pay_42`，收件表则需要保留两条。
 
-Webhook 接收器看着只是一个小接口，但它往往站在资金、订单和核心状态变更的最前线。把「验签求严、接收求快、缓冲求稳、消费求幂等」这四件事做扎实，半夜被重试风暴叫醒的日子就会彻底成为过去。
+后一种情况不能靠事件号去重。交易流水表应对渠道、商户和交易号建立联合唯一约束。整笔付款模式还需要限制同一订单只能绑定一笔成功交易。拆单付款允许多笔交易，须改为核算已付总额与可付余额。
+
+```sql
+CREATE TABLE webhook_inbox (
+  source VARBINARY(64) NOT NULL,
+  event_id VARBINARY(64) NOT NULL,
+  body MEDIUMBLOB NOT NULL,
+  state ENUM('ready','done','dead') NOT NULL DEFAULT 'ready',
+  failures INT UNSIGNED NOT NULL DEFAULT 0,
+  due_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  error_code VARCHAR(64) NULL,
+  PRIMARY KEY (source, event_id),
+  KEY due_tasks (state, due_at, source, event_id)
+) ENGINE=InnoDB;
+```
+
+`source` 对应预配置的渠道与商户组合，采用二进制列以保持编号大小写差异。正文用于重新解析和审计。若入口允许六万五千五百三十六字节，普通 `BLOB` 最多容纳六万五千五百三十五字节，因此表中选用 `MEDIUMBLOB`。
+
+接收消费者在开启事务后尝试插入收件记录。发生主键冲突时，读取已有行并比较事件类型、交易号、订单号、金额和币种。字段一致即视为重复投递，保留原有失败次数和调度时间，不重新激活已完成记录。
+
+若同一事件号对应不同付款金额，则把两次投递的差异及新流编号写入隔离记录。隔离提交后才能确认这条流消息。直接覆盖原文会改变已完成业务的审计依据，也会导致后续回放使用不同的金额。
+
+表结构约束失败、磁盘空间不足和连接中断都不能按主键冲突处理。若提交结果未知，接收消费者保留待确认记录，待连接恢复后按主键重新核对。确认命令使用流记录编号，而非业务事件号。
+
+### 用短事务处理到期任务
+
+示例使用 MySQL 8 和 InnoDB，数据库连接统一采用 UTC 时区。执行器每次在事务内选择一条到期记录并锁定，避免把长时间的网络调用放进行锁的持有区间。下列查询与后续写入使用同一个连接。
+
+```sql
+START TRANSACTION;
+SELECT source, event_id, body, failures
+FROM webhook_inbox
+WHERE state = 'ready' AND due_at <= CURRENT_TIMESTAMP(3)
+ORDER BY due_at, source, event_id
+LIMIT 1 FOR UPDATE SKIP LOCKED;
+```
+
+查无记录时结束事务，稍后重新扫描。`SKIP LOCKED` 会略过正在处理的行，因此空结果仅表示本次没有可锁定的候选项，不表示已经没有待办事项。并发执行也不会维持严格的全局到达顺序。
+
+获得记录后按商户和订单号锁定订单，检查币种与金额，再核对已有交易绑定关系。满足付款条件时写入交易流水、更新订单、插入待发送通知，最后将收件状态置为 `done` 并提交。任一步异常都需要回滚整个业务事务。
+
+| 锁定订单后的条件 | 事务内处理 | 收件结果 |
+| --- | --- | --- |
+| 待支付且金额、币种匹配，交易未被占用 | 记录交易并更新订单，新增发件记录 | 完成 |
+| 已支付且绑定相同交易，金额、币种一致 | 复核流水，不重复创建通知 | 完成 |
+| 交易已绑定其他订单 | 保留原绑定，记录冲突原因 | 隔离 |
+| 已关闭却收到成功付款 | 登记待核对款项，不自动恢复订单 | 隔离 |
+| 暂未查到订单且协议允许延迟建单 | 记录缺失原因和下次查询时间 | 等待重试 |
+
+例如两条事件同时绑定不同订单但使用相同交易号，两个订单行锁并不冲突。此时交易流水的唯一索引会阻止第二次插入。插入失败的事务回滚后，重新读取已提交的交易归属，才能区分重复通知与跨订单冲突。
+
+### 处理外部通知的不确定性
+
+发件表保存待发送的通知任务，与订单更新同库提交。假设每笔付款只产生一次到账通知，可对商户、交易号和通知类型建立唯一约束。以事件号为通知键会让描述同一交易的不同事件分别产生通知。
+
+独立发送进程读取发件记录，使用同一业务键调用下游。若下游已接收但响应丢失，本地记录仍可能显示待发送。下游支持幂等键时可以复用原键重试，否则应先查询发送结果，不能从本地超时推断远端执行失败。
+
+下游若只在有限期限内保存请求键，发送端还需要记录首次发送时间。超出有效期后，原键可能已经失去去重作用。无法查询结果且重复发送代价较高的操作，应进入人工核对流程。
+
+## 六、退避计算与失败记录的恢复
+
+### 明确重试次数和时长
+
+示例限制为首次尝试加五次重试。第六次业务失败直接隔离，不再安排第六个等待间隔。流消息的认领次数、接收端返回错误的次数和业务失败次数分开统计，以免数据库尚未接收事件就耗尽业务预算。
+
+```python
+from random import uniform
+
+def next_delay(failures: int, draw=uniform) -> float | None:
+    if failures < 1:
+        raise ValueError('failures starts at one')
+    if failures >= 6:
+        return None
+    ceiling = min(60, 5 * 2 ** (failures - 1))
+    return draw(ceiling / 2, ceiling)
+
+assert [next_delay(n, lambda lo, hi: hi) for n in range(1, 7)] == [
+    5, 10, 20, 40, 60, None
+]
+```
+
+每次等待从上限的一半到上限之间均匀抽取。五个间隔的上限相加为一百三十五秒，下限相加为六十七点五秒，期望总等待为一百零一点二五秒。计算不含事务耗时、轮询间隔和任务排队时间。
+
+若订单服务约定最晚五分钟才完成建单，即使每次抽到最长间隔，这组参数也可能在订单出现前耗尽。可将缺单事件改为按建单截止时间调度，在截止前保留一次最终核对，而非简单增加全部异常的重试次数。
+
+### 区分业务等待与事务回滚
+
+订单尚未出现属于可以提交的业务判断。持锁事务只更新失败次数、错误分类和下次到期时间，状态仍为 `ready`。计算时间基于数据库当前时刻，延迟值换算为毫秒后写入，避免依赖不同执行节点的系统时钟。
+
+数据库死锁则可能已经回滚整个事务，原事务内更新的计数也会消失。可先对事务冲突执行有限次短退避，持续失败时降低扫描并发并告警。数据库不可写期间不应声称已保存重试计划。
+
+如果需要跨进程限制事务失败次数，可在回滚后另开事务，锁定原任务并核对状态、原失败次数及原到期时间。只有三项都未变化才登记失败，防止迟到的异常处理覆盖其他进程已经提交的结果。
+
+提交时连接中断还存在另一种可能：数据库已经完成提交，仅确认包未到达。重新连接后应从主库检查收件状态和交易流水。若任务已完成，不能根据先前的异常把订单改回待支付。
+
+### 隔离与受控重放
+
+示例以 `dead` 状态保存隔离事件，调度查询自然排除这些记录。错误码用于区分金额冲突、交易归属异常和等待超期。排查时需要结合订单当前状态与渠道查询结果，不能把达到次数上限直接解释为报文错误。
+
+以延迟建单为例，确认订单已补建且交易仍未入账后，在一次事务中登记重放原因、操作编号及原失败次数，再将指定隔离行切换为可执行状态。若新一轮允许重新计数，历史次数应保留在重放记录中。
+
+重放操作按事件主键和预期状态更新，检查影响行数。若同一个操作编号已执行，则直接返回先前的重放记录。批量恢复前先验证单笔订单、流水和通知数量，再根据数据库剩余处理能力限制每批放行量。
+
+内部重放使用已验证并受访问控制的收件记录，不把旧签名请求重新提交到公开入口。若原始报文的可信来源无法确认，应由渠道重新签发通知或通过授权查询接口获取交易事实。
+
+## 七、按处理阶段验证故障恢复
+
+### 构造可重复的校验样本
+
+验签函数显式接收当前秒数，测试时可将时间戳固定为 `1700000000`。以固定测试密钥对前述 JSON 原文字节计算摘要，分别传入 `1700000300` 与 `1700000301`，两次调用的预期结果为通过和拒绝。
+
+测试正文改动时保持时间不变，保留原签名，仅在正文末尾追加一个换行。此时应在验签阶段被拒绝。对追加换行后的完整正文重新签名，字段解析应恢复正常。该对照可以区分签名输入错误与解析错误。
+
+重复字段测试需要对含有两个 `amount_cent` 的正文重新计算签名，否则请求会提前止于摘要校验。正确签名下的重复字段应返回格式错误，且流长度不变。长度比较应在没有其他写入和裁剪的独立流上进行。
+
+### 检查事务中断位置
+
+固定初始订单 `ord_8` 为待支付，应收金额为一万九千九百分，币种为人民币。每组测试从空收件表、空交易流水与空发件表开始，使用相同的事件样本。以下为按提交顺序推导的预期结果。
+
+| 试验条件 | 恢复动作 | 可验证的结果 |
+| --- | --- | --- |
+| 同一请求连续成功入队两次 | 消费两条不同流编号的记录 | 收件表一行，组内无遗留待确认项 |
+| 落库提交前终止消费者并断开连接 | 超过空闲阈值后认领 | 未提交写入回滚，重新插入一行 |
+| 收件提交后、确认前终止消费者 | 认领后比较已保存字段 | 原收件状态保持不变，补发确认 |
+| 订单更新后、事务提交前中断 | 断开连接并重新扫描到期任务 | 回滚后订单仍待支付，再执行后仅一笔流水 |
+| 改用新事件号描述同一笔付款 | 重新签名并完成两条事件处理 | 收件两行，流水与发件记录各一行 |
+| 相同事件号携带不同金额 | 分别签名后按顺序提交 | 首次正文保留，第二份进入冲突隔离 |
+
+测试认领时还可保留原进程，在第二个进程取得消息后恢复第一个进程。两个进程均尝试插入同一主键，最终只能保留一行。后执行的确认命令可能返回零，此时应核对已提交记录，而不是重新生成付款事件。
+
+### 用指标确定积压位置
+
+接收层分别记录签名拒绝、格式拒绝、写入超时和成功回执。延迟直方图按结果分类，避免大量快速拒绝请求降低整体分位数，从而掩盖成功入队路径变慢。渠道名适合作为有限集合标签，事件号只用于受控日志检索。
+
+队列层同时观察组内尚未投递的数量、待确认数量与最长空闲时间。若未投递数量下降而待确认数量持续上升，说明读取速度超过确认速度，需要检查数据库提交耗时与消费者是否仍在运行。
+
+在部分游标调整或历史删除条件下，Redis 无法给出准确的组延迟，`lag` 可能为空。监控采集应保留未知状态，结合最后投递编号及最近成功确认时间判断，不能将空值转换为零积压。
+
+数据库层分别统计已经到期的任务数与尚在退避期的任务数。若业务目标是到期后两分钟内开始处理，最老到期任务的等待时长就比全部待办数量更有判别力。对于反复退避的单条事件，还需保留首次接收时间。
+
+### 对账发现未到达的事件
+
+入口日志只能描述已经到达的请求。假设渠道账单列出一百笔成功付款，本地也有一百条成功通知，两侧数量相同仍不能证明交易集合相同。两条通知可能对应同一交易，另有一笔交易从未到达。
+
+对账时按一致的时区与结算区间提取成功交易，使用渠道、商户和交易号关联两侧记录，再核对币种、金额与退款状态。跨区间迟到的交易可通过重叠查询窗口补查，重复查询仍保留相同交易键。
+
+对于渠道存在而本地缺失的交易，先检查流中的未确认消息、收件状态和隔离原因，再决定是否请求渠道补发。对于本地已入账但渠道金额不同的交易，应保留原流水并登记差异，不能通过重复投递直接覆盖账务记录。

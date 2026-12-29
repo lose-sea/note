@@ -1,384 +1,457 @@
 # FastAPI 多态请求体设计实战：Tagged Union 与向前兼容校验
 
-> 线上支付回调网关把请求体写成 `Union[PayEvent, RefundEvent, CancelEvent]`，上线三天就出现一笔退款单被静默解析成支付事件，财务对账直接差了 4.2 万元。
-> 排查后发现，缺少显式判别字段的联合类型在宽松模式下会按字段数量“猜模型”，而且新增业务事件时老版本服务端没有兜底策略。
-> 这次重构我们彻底改用 Tagged Union 配合向前兼容隔离层，把校验耗时降到 0.8ms 以内，同时让契约演进不再引发线上事故。
+订单 `O7` 收到一条金额为 990 分的记录。仅凭订单号和金额，既可以解释为支付成功，也可以解释为全额退款。即使两个字段的类型、取值范围都正确，账款变动的方向仍然无法确定。
 
-多态请求体在支付回调、工作流编排、IoT 上报与多租户审计日志接口里非常常见。很多团队在 Pydantic v2 刚升级时，习惯把多个子模型直接塞进 `Union`，测试阶段样例规整，一上生产遇到缺字段、脏类型和版本错位就暴露问题。
+多态请求体需要回答两个不同的问题：这条记录声明了哪一种事件？记录中的字段是否符合这种事件的约束？Tagged Union（判别联合）用一个明确的标签回答前者，再由选中的模型回答后者。
 
-这篇笔记复盘一次真实的多态接口重构，从故障定位、判别字段设计、Pydantic v2 判别联合实现，到未知类型的向前兼容隔离、FastAPI 文档映射以及压测灰度观测，给出可以直接落地的工程方案。
+向前兼容还涉及第三个问题：旧接收端能否保留暂时无法解释的新事件？保留原文与执行退款的前提不同。以下用一份假设的支付通知协议分别说明校验、接收与执行的边界。
 
-## 一、多态请求体真实故障复盘
+## 一、普通联合如何处理重叠字段
 
-### 1.1 线上故障现象还原
+### 1.1 构造两种合法解释
 
-那天下午两点，财务告警显示对账单里有 17 笔退款入账金额翻倍。我第一反应是上游回调乱序，但查了网关日志后发现，这 17 笔回调都带着 `event_type=refund`，却在业务日志里打印成了支付成功事件。
+以下 Python 片段按顺序组织，示例环境可固定为 Python 3.11、Pydantic 2.10.6 和 FastAPI 0.115.8。先定义两个不含判别字段的模型，模拟只靠字段组合区分事件的协议。
 
-更诡异的是，网关并没有返回 422，指标面板上的校验失败率是零。说明请求确实通过了 FastAPI 与 Pydantic 的校验层，只是拿到了一个“长相相近”的错误模型对象，导致后续分发分支走错。
-
-复盘的故障单里，最典型的原始请求只有三个核心字段：`order_id`、`amount`、`reason`。退款事件里漏传了可选的 `pay_channel`，而支付事件也把 `pay_channel` 设成了可选字段，于是宽松联合解析直接把整条记录匹配到了 `PayEvent`。
-
-### 1.2 误匹配根因定位
-
-问题根源并不在 FastAPI，而在早期模型没有声明稳定的类型标签。我们用 Pydantic v2 默认的 smart union 机制测试了四种输入，只靠字段集合重叠去算匹配得分，一旦两个子模型字段高度相似，谁先后顺序靠前、谁的必填字段少，就会被优先命中。
-
-更致命的是代码里用了 `extra="ignore"`（Pydantic 默认值）。`reason` 字段虽然在 `PayEvent` 里不存在，却被静默丢弃，没有任何报错，整个解析链路连一条警告日志都没有留下。
-
-下面是我们复现问题的最小代码片段，错误示范与真实故障的触发逻辑完全一致：
+支付可以附带渠道，退款可以附带原因，但两项都不是必填字段。输入字典虽然包含 `event_type`，两个模型却都没有声明这个字段。默认的 `extra="ignore"` 会忽略未声明的键。
 
 ```python
-from typing import Literal, Union
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
-class PayEvent(BaseModel):
+class LegacyPay(BaseModel):
     order_id: str
-    amount: int
-    pay_channel: str | None = None
+    amount_cents: int
+    channel: str | None = None
+
+class LegacyRefund(BaseModel):
+    order_id: str
+    amount_cents: int
     reason: str | None = None
 
-class RefundEvent(BaseModel):
-    order_id: str
-    amount: int
-    reason: str | None = None
-
-# 宽松 Union：缺少判别字段，且允许额外字段被静默丢弃
-RawEvent = Union[PayEvent, RefundEvent]
-
-# 传入退款载荷时，PayEvent 字段完全覆盖，直接误匹配成功
-bad = PayEvent(order_id="O2026122801", amount=990, reason="超时退款")
-assert isinstance(bad, PayEvent), "退款单被误判为支付单"
+row = dict(order_id="O7", amount_cents=990, event_type="payment.refunded")
+a = TypeAdapter(LegacyPay | LegacyRefund).validate_python(row)
+b = TypeAdapter(LegacyRefund | LegacyPay).validate_python(row)
+assert isinstance(a, LegacyPay)
+assert isinstance(b, LegacyRefund)
+assert "event_type" not in a.model_dump()
 ```
 
-这段代码揭示了两条铁律：凡是多态协议，必须有显式且必填的判别字段；凡是多态模型，不能默认信任 `extra="ignore"` 去吞掉上下文信息，否则排障现场根本看不到被丢弃的脏字段。
+这里的两个适配器接收完全相同的字典，唯一的变化是联合成员的声明顺序。直接调用 `LegacyPay(**row)` 只能证明支付模型接受这份输入，无法验证联合究竟选择哪个分支。
 
-## 二、判别字段设计原则与约束
+### 1.2 分析匹配规则的影响
 
-### 2.1 判别字段命名约束
+从 Pydantic 2.8 开始，默认的 smart 模式在比较模型分支时优先考虑成功设置的有效字段数，嵌套模型的有效字段也会计入。数量相同时再考虑类型匹配的精确程度。
 
-判别字段（discriminator）是一个贯穿全生命周期的契约常量，一旦线上发布就几乎不能再改。
+示例中两个模型各接收两个显式字段，输入类型也同样精确，平局时保留先匹配的分支。若在字典中补入 `reason="duplicate"`，退款模型多接收一个字段，第一条断言的预期就需要改变。
 
-我们最终统一用 `event_type` 作为顶层字段，值采用稳定的短横线小写枚举或 `Literal` 字符串，比如 `payment.succeeded`、`payment.refunded`、`order.canceled`。
+这项差异并不能证明退款原因适合作为标签。支付记录以后也可能增加同名字段，原有优势随之消失。smart 模式的细节还可能随依赖版本调整，不宜把评分结果写成外部协议。
 
-字段命名有三个硬约束：第一，所有同级变体必须同名且必填；第二，禁止使用容易随业务扩展漂移的语义，比如 `type` 太泛容易和内部类型字段冲突；第三，禁止把数据库自增 ID 或中文标题放进判别值，因为判别值要直接映射到 OpenAPI、监控标签和路由分发表。
+改用 `left_to_right` 可以固定尝试次序，但含义只是采用首个通过校验的模型。若两个分支都能通过，固定次序只会固定结果，不能补充输入中缺失的业务信息。
 
-如果接口需要把事件版本也纳入契约，建议独立放一个 `schema_version` 字段，而不是把版本拼到 `event_type` 里。这样同一个事件类型可以做字段级演进，而不会瞬间裂变出十几个需要维护的联合分支。
+### 1.3 分离三种校验职责
 
-### 2.2 扁平与嵌套结构取舍
+标签、额外字段策略和类型转换分别约束不同的问题。以支付和退款都允许正整数金额为例，金额校验再严格，也无法判断一笔正数代表收款还是退款。
 
-多态体结构通常有两种组织方式：扁平结构把 `event_type` 和业务字段平铺在同一个 JSON 对象里；嵌套结构把业务字段包进 `payload`，外层只留 `event_type`、`event_id`、`occurred_at` 等元数据。
+| 需要判断的问题 | 对应机制 | 单独使用时的局限 |
+| --- | --- | --- |
+| 应选择哪种事件 | `Literal` 与 `discriminator` | 不检查订单是否存在 |
+| 是否允许多传字段 | `extra="forbid"` | 无法区分字段集合相同的模型 |
+| 是否接受字符串金额 | `Field(strict=True)` 配合 `int` | 不限制金额的正负 |
+| 金额是否落在协议范围内 | `gt` 与 `le` | 不知道订单的可退余额 |
+| 当前交易是否允许退款 | 事务内的状态与余额检查 | 不能代替请求体校验 |
 
-在我们的回调网关场景里，最终选择了“外层信封 + 内层 payload”的折中方案，即外层固定放判别字段 `event_type`，公共字段 `event_id`、`tenant_id` 放外层，差异化业务字段放 `data`。这样网关日志采集、幂等去重和死信队列不需要知道具体事件结构就能直接落库。
+## 二、设计可独立解析的事件信封
 
-对比两种方案的权衡如下表所示：
+### 2.1 确定公共字段的含义
 
-| 设计维度 | 扁平 Tagged Union | 嵌套 Envelope + Data | 隐式 Smart Union |
-| --- | --- | --- | --- |
-| 歧义风险 | 低，依赖顶层判别字段 | 极低，元数据与载荷解耦 | 高，易因字段重叠错配 |
-| OpenAPI 可读性 | 良，字段平铺 | 优，公共字段统一展示 | 差，生成庞大 anyOf |
-| 通用拦截能力 | 弱，鉴权与幂等需逐分支写 | 强，中间件只看外层信封 | 几乎没有 |
-| 演进成本 | 中，公共字段重复声明 | 低，版本号可挂在外层 | 高，改一处影响全分支 |
-| 排障友好度 | 中 | 高，原始载荷可完整隔离 | 低，脏字段常被吞掉 |
+假设一个租户只有一个事件编号分配方，`event_id` 在该租户内唯一，同一事件重试时保持不变。订单号则标识业务对象，一笔订单可以关联支付、部分退款和再次退款等多条事件。
 
-### 2.3 严格模式与字段防漂移
+例如订单 `O7` 支付 990 分，随后分两次退回 300 分和 690 分。三条记录需要三个不同的事件编号。若把订单号用作去重键，第一笔退款就可能被误当成支付通知的重复投递。
 
-为了防止上游厂商私自塞进脏字段而我们毫无察觉，我们在所有核心子模型上统一启用 `ConfigDict(extra="forbid")`。但这会带来一个现实问题：老版本服务端遇到上游新增字段时会直接报 422，线上流量受损。
-
-我们的处理办法是分层开启：内部受控服务之间强开 `extra="forbid"`，发现字段漂移立刻报警；面向外部商户的公共网关则在 Pydantic 层捕获未知字段并记录结构化指标，同时只在调度到具体处理器前做字段白名单核对。
-
-```mermaid
-flowchart TD
-    A["HTTP 请求进入 FastAPI"] --> B{"外层信封基础校验"}
-    B -- 失败 --> E1["返回 422 结构化错误"]
-    B -- 通过 --> C{"读取 event_type 判别值"}
-    C -- 已注册类型 --> D["路由到对应 Tagged Union 分支"]
-    D -- 校验通过 --> F["写入审计日志并进入业务处理"]
-    D -- 字段非法 --> E2["返回带 loc 路径的 422"]
-    C -- 未知类型 --> G{"策略判断: 严格/兼容"}
-    G -- 严格模式 --> E3["返回 422 UNKNOWN_EVENT_TYPE"]
-    G -- 向前兼容模式 --> H["存入 UnknownEvent 隔离表"]
-    H --> I["写入死信告警并等待人工或升级消费"]
-```
-
-## 三、判别联合模型完整实现代码
-
-### 3.1 模型定义与校验代码
-
-在 Pydantic v2 中，推荐使用 `Annotated[Union[...], Field(discriminator="event_type")]` 来实现 Tagged Union。
-
-注意每个变体都必须给 `event_type` 赋一个 `Literal` 字面量类型，Pydantic 会在应用启动阶段静态构建判别映射表。
-
-如果两个分支误写了同一个 `Literal` 值，启动阶段就会立刻抛出重复 tag 异常，避免把错误拖到运行时才暴露。同时我们给每个模型单独配置 `ConfigDict(extra="forbid", frozen=True)`，冻结实例既能防止业务代码中途修改金额，也能在并发异步处理时减少状态污染风险。
-
-```python
-class EnvelopeBase(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    event_id: str
-    tenant_id: str
-    occurred_at: datetime
-    schema_version: int = 1
-
-class PaySucceeded(EnvelopeBase):
-    event_type: Literal["payment.succeeded"]
-    order_id: str
-    amount_cents: int = Field(gt=0)
-
-class PaymentRefunded(EnvelopeBase):
-    event_type: Literal["payment.refunded"]
-    order_id: str
-    amount_cents: int = Field(gt=0)
-    refund_reason: str
-
-class OrderCanceled(EnvelopeBase):
-    event_type: Literal["order.canceled"]
-    order_id: str
-
-EventBody = Annotated[Union[PaySucceeded, PaymentRefunded, OrderCanceled], Field(discriminator="event_type")]
-```
-
-### 3.2 判别路由校验流程
-
-有了 `TypeAdapter`，我们不仅能用于 FastAPI 的请求体参数，还能直接拿来做单元测试、消息队列消费端的反序列化和离线回放校验，不需要每次都起一遍 HTTP 服务。
-
-校验时 `EVENT_ADAPTER.validate_json(raw_bytes)` 会先解析 JSON，再按 `event_type` 做哈希查表，O(1) 直接定位模型，不再对所有分支逐个尝试匹配。遇到缺失判别值时，报错信息会明确指出 `tag` 字段缺失，比之前的模糊 union 报错清晰得多。
-
-当我们要做 `mypy` 或 IDE 类型收窄时，Python 3.10+ 配合 `match evt:` 语句就能无缝完成模式匹配。每个分支的类型都能被静态检查器准确识别，业务处理器里不会再把 `amount_cents` 错写成 `amount`。
-
-这里还可以顺手补上 `OrderCanceled` 的精简定义（仅含 `event_type`、`order_id`、`operator_id`），并在模块初始化阶段执行 `EVENT_ADAPTER = TypeAdapter(EventBody)`。全局只构建一次判别索引表，避免每次校验都重复扫描类型注解。
-
-## 四、版本演进与向前兼容策略
-
-### 4.1 新增与下线类型规则
-
-多态接口一定会演进，关键是怎么保证发布过程中新旧节点共存时不炸。我们的契约演进规则有四条：第一，永远只增不改，已有字段语义与类型绝不原地修改；第二，新增必填字段时，必须先在旧服务端升级兼容逻辑，再让上游开始必填下发。
-
-第三，下线旧事件类型前，先看连续 14 天的审计日志里该 `event_type` 的命中量是否为 0，再标记为 `deprecated`，保留只读兼容 30 天后清理。第四，`schema_version` 递增时只允许叠加可选字段，默认值必须向前兼容。
-
-很多团队会问，如果是破坏性结构变更怎么办？我们的结论是：破坏性变更绝不塞进原有 `Union` 里搞“同 tag 双版本”，而是新开 `v2.event_type` 名称或新开 `/v2/events` 路由，靠双写与影子流量过渡，避免一个分支里塞进十几个 `Optional` 字段把类型系统掏空。
-
-### 4.2 未知类型隔离兜底
-
-向前兼容最怕的场景是：消费端不是同一天升级，生产端先上线了新事件类型 `payment.chargeback`，旧版消费端一收到就因为不认识的 tag 返回 422，生产端不断重试又不敢丢弃，最终把队列堵死。
-
-解决办法是在处理入口区分“协议级错误”和“业务版本级未知”。先只校验外层信封（`event_id`、`tenant_id`、`event_type`、`occurred_at`），确认这是合法报文后，如果 `event_type` 不在当前已知分支集合里，就按配置切到隔离策略。
-
-我们设计了三种处理级别供不同接口选择：核心资金回调一律严格返回 422 让上游拦截；业务订阅消息默认降级为 `UnknownEvent` 冻结入隔离表，等待版本升级后重放；审计归档流则原样落冷存储，不做强模型反序列化。对比策略如下：
-
-| 未知事件处理策略 | 返回状态码 | 对上游重试影响 | 数据安全性 | 适用场景 |
-| --- | --- | --- | --- | --- |
-| 严格拒绝（Ignore/Reject） | 422 | 触发上游退避重试 | 高，绝不误消费 | 资金支付、风控扣款 |
-| 降级隔离（UnknownEvent） | 202 | 上游确认收妥不重试 | 高，原文保留可重放 | 订单状态、会员通知 |
-| 原样转发（Passthrough） | 200 | 无重试压力 | 中，依赖下游兜底 | 纯日志归档、审计流 |
-| 静默丢弃（Drop + 指标） | 200 | 无重试压力 | 低，仅适合非关键埋点 | 运营统计、低价值上报 |
-
-```python
-from typing import Any
-from pydantic import BaseModel, ValidationError
-
-class EventEnvelope(BaseModel):
-    event_id: str
-    tenant_id: str
-    event_type: str
-    occurred_at: datetime
-    schema_version: int = 1
-
-def parse_event(raw_json: bytes, compat_mode: bool = True) -> Any:
-    env = EventEnvelope.model_validate_json(raw_json)
-    try:
-        return EVENT_ADAPTER.validate_json(raw_json)
-    except ValidationError as exc:
-        err_types = {e["type"] for e in exc.errors()}
-        is_unknown_tag = any("tag" in t or "union" in t for t in err_types)
-        if compat_mode and is_unknown_tag:
-            return {"quarantined": True, "envelope": env, "raw": raw_json.decode("utf-8")}
-        raise
-```
-
-这段兜底逻辑要注意一个细节：只有确认是 `discriminator` 未知导致的失败才走隔离，如果是 `amount_cents` 为负数这种业务字段违规，必须继续抛错返回 422，不能把所有校验错误都当成版本不兼容混在一起。
-
-## 五、路由接入与错误响应规范
-
-### 5.1 路由接入与错误规范
-
-在 FastAPI 中接入 Tagged Union 非常直接，把 `event: EventBody` 作为路径函数的请求体参数即可。但默认的 `RequestValidationError` 返回格式比较冗长，尤其是嵌套路径里的 `ctx` 可能带非 JSON 序列化对象，反而让前端难以解析。
-
-我们统一注册了全局异常处理器，把错误归一成稳定结构的响应体：包含 `code`、`request_id`、`event_type` 和 `errors` 列表。每个错误项只保留 `loc`、`msg`、`type` 三个字段，既控制响应体积，也避免泄露内部模型结构。
-
-```python
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-
-@app.exception_handler(RequestValidationError)
-async def on_validation_error(request: Request, exc: RequestValidationError):
-    rid = request.headers.get("x-request-id", "unknown")
-    errs = [
-        {"loc": ".".join(map(str, e.get("loc", []))),
-         "type": e.get("type", ""), "msg": e.get("msg", "")}
-        for e in exc.errors()
-    ]
-    return JSONResponse(status_code=422,
-        content={"code": "INVALID_EVENT", "request_id": rid, "errors": errs})
-
-@app.post("/v1/events")
-async def ingest_event(event: EventBody):
-    return {"accepted": True, "event_id": event.event_id}
-```
-
-### 5.2 文档映射与契约输出
-
-Pydantic v2 会自动把 `Field(discriminator="event_type")` 导出为 JSON Schema 中的 `oneOf` 加 `discriminator` 结构，FastAPI 生成的 `/openapi.json` 也会同步输出。
-
-前端与第三方接入方在 Swagger UI 里会看到一个干净的下拉模型选择框，而不是十几个字段混杂的“大杂烩表单”。联调阶段前端只需读取判别值切换表单项，不容易再出现把退款字段填进支付模板的低级错误。
-
-导出后的 OpenAPI 片段大致如下，可以看到 `mapping` 字段把每个 tag 精准映射到了对应的 `$ref`，联调阶段前端只需按 `event_type` 切换字段即可：
+`event_type` 描述已经发生的事实，采用小写点分名称。`schema_version` 描述该事实的编码规则。两者分开后，退款金额从整数分改为十进制元时，可以保留事件名称并显式调整版本。
 
 ```json
 {
-  "oneOf": [
-    {"$ref": "#/components/schemas/PaySucceeded"},
-    {"$ref": "#/components/schemas/PaymentRefunded"},
-    {"$ref": "#/components/schemas/OrderCanceled"}
-  ],
-  "discriminator": {
-    "propertyName": "event_type",
-    "mapping": {
-      "payment.succeeded": "#/components/schemas/PaySucceeded",
-      "payment.refunded": "#/components/schemas/PaymentRefunded",
-      "order.canceled": "#/components/schemas/OrderCanceled"
-    }
+  "tenant_id": "T1",
+  "event_id": "E2",
+  "event_type": "payment.refunded",
+  "schema_version": 1,
+  "occurred_at": "2026-01-02T03:04:05+08:00",
+  "data": {
+    "order_id": "O7",
+    "amount_cents": 300,
+    "refund_id": "R1"
   }
 }
 ```
 
-我们在 CI 里增加了契约快照校验：每次 PR 改动模型后，重新导出 OpenAPI JSON 与仓库里的基线版本做 diff。如果出现删除字段、修改判别值或把可选字段改为必填，流水线直接红灯阻断合入。
+这里的 `refund_id` 标识退款业务单，`event_id` 标识一条通知。若业务单先产生申请通知，随后又产生完成通知，两条通知可以引用同一退款单。事件去重和退款单状态约束因此需要分别建立。
 
-## 六、批量事件与混合载荷校验
+### 2.2 区分外层与内层约束
 
-### 6.1 批量载荷解析技巧
+扁平结构也能使用判别联合。把业务字段集中到 `data` 的主要理由是让旧接收端能够在不知道新业务字段的情况下校验外层结构。代价是字段路径多了一层，已有扁平客户端需要显式转换。
 
-不少上游为了减少连接开销，会把多条异构事件打成一个 JSON 数组批量推送。最开始我们写了 `List[EventBody]`，结果一批 50 条数据里只要第 49 条有一个字段缺失，整批就返回 422，上游根本无法定位是哪条失败。
-
-针对批量接口，我们区分了两类语义：同步扣款类需要强一致，整批原子校验；异步回调与埋点则采用“部分成功 + 逐条结果回执”。实现上先用 `TypeAdapter(list[EventBody])` 做快速通道校验，失败时再降级为逐条校验并收集索引。
+示例约定外层结构跨版本稳定，`data` 始终是对象，版本号始终是正整数。若未来协议把 `data` 改成数组，旧入口连信封都无法确认，需要独立的入口或外层协议版本。
 
 ```python
-BATCH_ADAPTER = TypeAdapter(list[EventBody])
+from typing import Annotated, Literal
+from pydantic import AwareDatetime, ConfigDict, Field, ValidationError
 
-def parse_fast(payload: bytes) -> list[EventBody]:
-    return BATCH_ADAPTER.validate_json(payload)
+Key = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+Tag = Annotated[str, Field(max_length=64, pattern=r"^[a-z]+(\.[a-z]+)+$")]
+Version = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+Cents = Annotated[int, Field(strict=True, gt=0, le=100_000_000)]
 
-def parse_batch(payload: bytes, max_batch: int = 100) -> dict:
-    raw = json.loads(payload)
-    if not isinstance(raw, list) or len(raw) > max_batch:
-        raise ValueError("invalid batch container")
-    ok, errs = [], []
-    for i, row in enumerate(raw):
-        try:
-            ok.append({"idx": i, "ev": EVENT_ADAPTER.validate_python(row)})
-        except ValidationError as e:
-            errs.append({"idx": i, "loc": e.errors()[0]["loc"]})
-    return {"ok": not errs, "items": ok, "errors": errs}
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+class Header(Closed):
+    tenant_id: Key
+    event_id: Key
+    occurred_at: AwareDatetime
+    schema_version: Version
+
+class Envelope(Header):
+    event_type: Tag
+    data: dict[str, object]
 ```
 
-### 6.2 局部成功与事务边界
+`Header` 与 `Envelope` 都继承了禁止额外字段的配置。`data` 在这一层只是字典，因此键名不受外层配置限制。后续业务模型也要继承 `Closed`，才能独立拒绝内层未声明的字段。
 
-批量接口虽然提升了吞吐，但事务边界设计不好会引发隐蔽 bug。例如某批 100 条事件中前 60 条合法、后 40 条非法，如果业务处理器中途抛出数据库异常，已经写入的 60 条怎么保证幂等重试不留脏数据？
+`AwareDatetime` 要求解析结果带有时区信息，但并不限定输入只能是示例中的字符串。默认转换还可能接受时间戳。若协议要求固定的日期文本格式，需要在转换前检查原始类型与格式。
 
-我们的做法是两层隔离：第一层是解析层的纯内存校验，不触碰数据库，先算出可执行子集；第二层是落库阶段每条事件独立幂等键（`tenant_id + event_id`），通过 `INSERT ... ON CONFLICT DO NOTHING` 保证重复批次安全跳过。
+事件发生时间与接收时间应分别记录。前者用于还原业务时间线，后者用于计算积压和保留期限。发生时间可能受发送端时钟偏差影响，不能单凭时间先后覆盖订单状态。
 
-同时，批量场景要严格限制请求体大小与单批条数。Pydantic 只管字段类型不管总字节，必须在 ASGI 中间件或网关层配合 `max_batch=100`、`2MB` 上限双保险，防止单条超长字符串把进程内存打满。
+### 2.3 明确金额与标识边界
 
-以我们的实测为例，单批 100 条合法载荷平均耗时 5.8ms，而一旦有上游塞进 2MB 的大文本字段，内存分配就会抖动到 40ms 以上，因此网关层体积拦截必须前置。
+示例限定单一币种，以分为最小单位，最高金额假设为一百万元，换算后是 `100_000_000` 分。正整数约束排除了零值和负值，变动方向由事件类型决定，避免同时用负号和退款标签表达方向。
 
-## 七、压测对比与灰度观测方案
+严格整数还会拒绝 `true`、`300.0` 和 `"300"`。这些值即便在某些语言中可以转换成整数，也不满足此处的输入契约。支持多币种时还需明确币种代码及各自的最小计价单位。
 
-### 7.1 压测指标前后对比
+标识符只接受限定字符集合，不做去空格或大小写折叠。若数据库使用不区分大小写的排序规则，`E2` 和 `e2` 可能命中同一唯一键。存储层的相等规则需要与协议保持一致。
 
-重构完成后，我们在预发环境用 18 万条真实脱敏回调样本做了四组压测（单条请求 + 批量 50 条，8 并发连接）。旧方案与 Tagged Union 方案的差异非常明显，尤其是误匹配率和错误定位耗时：
+## 三、按事件标签建立确定的分支
 
-| 校验方案 | P50 延迟 | P99 延迟 | 错配率 | 异常报错可读性 |
-| --- | --- | --- | --- | --- |
-| 旧版 raw Union（默认 ignore） | 1.9ms | 6.4ms | 0.37% | 差，含糊提示匹配失败 |
-| Tagged Union + forbid | 0.7ms | 2.1ms | 0.00% | 优，精准定位 tag/字段路径 |
-| Tagged Union + 逐条异常收集 | 0.9ms | 2.6ms | 0.00% | 优，带批次索引 |
-| 批量 TypeAdapter（50 条/批） | 3.1ms/批 | 7.8ms/批 | 0.00% | 优，单条均值 0.06ms |
+### 3.1 编写第一版业务模型
 
-可以看到，显式判别并没有带来额外性能开销，反而因为 Pydantic v2 直接哈希查表替代了多分支尝试，P99 延迟下降了约 67%。而开启 `extra="forbid"` 带来的额外字段遍历开销在单次 0.2ms 以内，完全被丢掉冗余分支匹配省了回来。
+第一版只支持支付成功、退款完成和订单取消。前两者共享订单号与金额，但退款还需要退款单号。取消事件只有订单号，不应通过把金额设为可空来复用支付模型。
 
-### 7.2 指标观测与灰度放量
+```python
+class V1(Header):
+    schema_version: Annotated[Version, Field(le=1)]
 
-校验层重构上线前，我们在指标体系中补充了四个核心维度，用于定位误匹配与版本漂移：
+class Order(Closed):
+    order_id: Key
 
-核心指标分别是 `event_ingest_total{event_type,status}`、`event_unknown_tag_total`、`event_validation_failed_total{error_type}` 以及 `event_quarantine_bytes`。
+class PaidData(Order):
+    amount_cents: Cents
 
-其中 `error_type` 直接取 Pydantic 的 `type` 字段，不拼接异常文本或请求 ID，避免 Prometheus 时间序列基数爆炸把监控存储打满。
+class RefundData(PaidData):
+    refund_id: Key
 
-灰度时先让 5% 的商户流量走新校验层，同时开启影子比对：把同一份原始 JSON 分别喂给旧逻辑和新逻辑，只要新逻辑拒绝了旧逻辑放行的请求，就记录差异样本并告警。观察 24 小时无差异后，再按 25%、50%、100% 逐步放开。
+class Paid(V1):
+    event_type: Literal["payment.succeeded"]
+    data: PaidData
 
-配套的 Prometheus 告警规则和发布开关配置如下：
+class Refunded(V1):
+    event_type: Literal["payment.refunded"]
+    data: RefundData
 
-```yaml
-groups:
-  - name: fastapi-event-validation
-    rules:
-      - alert: UnknownEventTagSpike
-        expr: sum(rate(event_unknown_tag_total[5m])) > 2
-        for: 3m
-        labels:
-          severity: warning
-        annotations:
-          summary: "未知事件判别值激增，可能存在上游新版本先发"
-      - alert: EventValidationErrorSpike
-        expr: |
-          sum(rate(event_validation_failed_total{error_type!~"literal_error|union_tag_invalid"}[5m]))
-          / sum(rate(event_ingest_total[5m])) > 0.01
-        for: 2m
-        labels:
-          severity: critical
+class Canceled(V1):
+    event_type: Literal["order.canceled"]
+    data: Order
+
+Variants = Paid | Refunded | Canceled
+Event = Annotated[Variants, Field(discriminator="event_type")]
+EVENT = TypeAdapter(Event)
 ```
 
-另外，线上排障时一定要把被隔离的原始载荷按租户分区轮转清理，默认保留 7 天、单租户上限 200MB，避免某个上游持续发脏数据把隔离表撑爆磁盘。隔离表同时记录首次入表时间与重试次数，升级模型后由后台任务按批次重放并标记状态：
+`Version` 的下界为一，`V1` 又把上界限定为一，两项约束合起来只接受整数版本一。这样即使某个调用方绕过通用信封，直接使用 `EVENT`，第二版也不会被解释成第一版。
+
+判别字段位于联合成员本身，因此 `discriminator` 标注在整个事件联合上。若把联合移到 `data`，解析器会在业务对象内部寻找标签，无法直接读取父对象的 `event_type`。
+
+各个分支的标签没有默认值。解析器必须先从输入提取标签，之后才会进入具体模型。即使某个模型单独构造时能够填入默认标签，也不能据此推断缺少标签的联合输入会自动选择该模型。
+
+### 3.2 验证标签与字段路径
+
+适配器在构建时建立标签到分支的映射。同一层的两个分支不能竞争同一个标签。适配器放在模块级可复用已构建的校验器，也能让映射冲突在初始化阶段暴露。
+
+以下断言使用前述退款样例。每个反例只改变一个条件，便于区分标签提取失败、标签不受支持和分支内部校验失败。
+
+```python
+sample = dict(tenant_id="T1", event_id="E2", schema_version=1,
+              occurred_at="2026-01-02T03:04:05+08:00",
+              event_type="payment.refunded",
+              data=dict(order_id="O7", amount_cents=300, refund_id="R1"))
+assert isinstance(EVENT.validate_python(sample), Refunded)
+
+def failure(obj):
+    try:
+        EVENT.validate_python(obj)
+    except ValidationError as exc:
+        return exc.errors()[0]
+    raise AssertionError("expected validation failure")
+
+assert failure(sample | {"event_type": "payment.disputed"})["type"] == "union_tag_invalid"
+bad = sample | {"data": sample["data"] | {"amount_cents": 0}}
+assert failure(bad)["loc"] == ("payment.refunded", "data", "amount_cents")
+```
+
+错误路径最前面的 `payment.refunded` 表示已选中的联合分支，不是 JSON 中实际存在的同名对象。生成表单提示时，金额对应的文档路径是 `/data/amount_cents`，不能机械地把错误路径各段拼成指针。
+
+若删除整个 `event_type` 键，直接校验联合会得到 `union_tag_not_found`。若先校验 `Envelope`，同一输入则会在必填字段检查处得到 `missing`。错误码取决于实际执行的第一道校验。
+
+把标签改为 `payment.succeeded` 而保留退款单号，会触发 `extra_forbidden`。若再删掉退款单号，输入就符合支付模型。此时仅靠结构校验已无法判断发送方是否标错事件，仍需核对可信交易记录。
+
+## 四、区分未知版本与无效请求
+
+### 4.1 建立明确的接收策略
+
+严格入口只接受已声明的事件。兼容入口则允许保存符合公共信封、但尚无对应模型的记录。两者的区别在于是否承担后续保管和重放责任，而不是是否放宽已知金额的校验。
+
+```mermaid
+flowchart TD
+    A["通过来源认证的请求"] --> B{"公共信封有效？"}
+    B -->|否| C["拒绝并报告字段错误"]
+    B -->|是| D{"版本和标签均受支持？"}
+    D -->|是| E{"业务模型有效？"}
+    E -->|否| C
+    E -->|是| F["提交待处理记录"]
+    D -->|否| G{"允许隔离？"}
+    G -->|否| C
+    G -->|是| H["提交隔离记录和原文"]
+    H --> I{"提交成功？"}
+    F --> I
+    I -->|是| J["返回接收状态"]
+    I -->|否| K["报告存储失败"]
+```
+
+图中的来源认证还包括核对租户授权。请求体中的 `tenant_id` 只是声明，不能直接决定记录归属。若签名覆盖原始字节，验签应使用协议指定的原文，不能先把字典重新序列化。
+
+兼容判断可以直接读取模型生成的判别映射，避免手工再写一套标签清单。以下函数只做内存分类，返回值不代表数据已保存，也不表示业务操作已成功。
+
+```python
+import json
+
+TAGS = frozenset(EVENT.json_schema()["discriminator"]["mapping"])
+
+def classify(raw: bytes):
+    obj = json.loads(raw)
+    env = Envelope.model_validate(obj)
+    if env.schema_version != 1:
+        return "unknown_version", env
+    if env.event_type not in TAGS:
+        return "unknown_type", env
+    return "ready", EVENT.validate_python(obj)
+
+assert classify(json.dumps(sample).encode())[0] == "ready"
+future = sample | {"schema_version": 2}
+assert classify(json.dumps(future).encode())[0] == "unknown_version"
+```
+
+函数只解码一次 JSON，但已知事件的公共字段会校验两次。第二次传入原始字典而非信封的导出结果，可以避免第一次转换改变字段的原始表示。存储隔离记录时还需由调用层保留 `raw`。
+
+示例假设输入为标准 JSON，键名不重复。Python 默认解码器遇到重复键会保留最后一个值。对签名回调，可在统一解码入口通过 `object_pairs_hook` 拒绝重复键，并通过 `parse_constant` 拒绝非标准数值常量。
+
+### 4.2 推导边界输入的结果
+
+以下变化都以同一份合法退款样例为起点，分别应用而不累积。兼容入口按版本优先分类，因此同时出现新版本和新标签时，只记一次未知版本，避免重复统计。
+
+| 样例变化 | 首个决定结果的步骤 | 兼容入口的处理 |
+| --- | --- | --- |
+| 删除 `event_id` | 信封必填项检查 | 拒绝，缺少去重依据 |
+| 标签改成空字符串 | 标签格式检查 | 拒绝，不进入隔离区 |
+| 标签改成 `payment.disputed` | 第一版标签查询 | 隔离为未知类型 |
+| 版本改成整数 `2` | 版本查询 | 隔离为未知版本 |
+| 版本改成字符串 `"2"` | 严格整数检查 | 拒绝，不进行版本推断 |
+| 金额改成 `0` | 退款金额下界检查 | 拒绝，不改走其他分支 |
+| 新增 `data.memo` | 退款模型额外字段检查 | 拒绝，需明确扩展规则 |
+
+未知版本的 `data` 即使包含名为 `amount_cents` 的键，也不能据此套用第一版金额规则。隔离记录只能表明信封合法，不能作为已验证的金额参与汇总、对账或余额更新。
+
+未知标签还可能是拼写错误。若支持隔离，需记录首次出现时间、来源和出现次数，结合协议登记信息决定补充模型还是联系发送方纠正。无限重试不会使未注册的标签自动生效。
+
+### 4.3 规划新增字段的顺序
+
+给退款增加可选备注时，新模型能读取不带备注的旧请求，但旧模型会拒绝携带备注的新请求。所谓可选，只描述接收端允许缺省，不说明旧端能否接受额外字段。
+
+一种迁移顺序是先更新所有接收端，使其接受缺省和显式备注，再允许发送端写入备注。回退期间若仍可能运行旧模型，发送端还需要能够暂停写入，或按目标端能力选择编码。
+
+对频繁变化且不影响结算的附加信息，可以提前声明独立的 `extensions` 字典，限制键数、键长和值类型。业务处理器只读取明确登记的键，不能让扩展字段覆盖金额、币种或租户标识。
+
+若第二版改变金额单位，则应按版本选择不同适配器，每个适配器内部再按标签分派。这样同一个退款标签可以存在于两个独立联合中，历史记录也能按原始版本重新解释。
+
+## 五、对齐接口响应与文档契约
+
+### 5.1 声明严格校验端点
+
+以下 FastAPI 端点只提供校验预览，不写收件表，也不触发交易。使用 `Body(discriminator=...)` 明确声明请求体的判别字段，分支集合与离线适配器共用 `Variants`。
+
+```python
+from fastapi import Body, FastAPI
+
+app = FastAPI()
+
+@app.post("/v1/events/validate")
+async def validate_event(
+    event: Annotated[Variants, Body(discriminator="event_type")],
+):
+    return {"valid": True, "event_id": event.event_id}
+
+op = app.openapi()["paths"]["/v1/events/validate"]["post"]
+schema = op["requestBody"]["content"]["application/json"]["schema"]
+assert schema["discriminator"]["propertyName"] == "event_type"
+assert set(schema["discriminator"]["mapping"]) == TAGS
+assert len(schema["oneOf"]) == 3
+```
+
+`oneOf` 表示实例应当恰好满足一个候选模式。各分支互斥的关键在于必填标签的字面量约束。`discriminator` 提供定位分支的信息，并不能替代各分支自身的字段定义。
+
+仅比较映射键集合还无法发现两个目标引用互换。进一步的契约测试可以沿 `mapping` 的本地引用找到组件，检查 `properties.event_type.const` 是否等于映射键，并核对 `required` 中包含标签。
+
+兼容入口若也声明为上述严格联合，未知事件会在路径函数执行前被拒绝。需要隔离时可以把请求体声明为 `Envelope`，在端点内完成版本分派，并在文档中分别说明已知分支和隔离条件。
+
+### 5.2 控制错误信息的范围
+
+FastAPI 请求参数校验失败通常通过 `RequestValidationError` 生成 422 响应。路径函数内部调用适配器抛出的 `ValidationError` 并不会自动获得同一处理方式，需在输入校验边界显式转换。
+
+不宜把所有 `ValidationError` 全局改成客户端错误。例如数据库读出的记录无法构造响应模型，问题发生在服务端。把它归为输入错误会误导重试策略，也会隐藏数据一致性问题。
+
+公开错误结构可使用稳定的业务码、受控字段路径和关联编号。原始 `input` 可能包含完整请求，`ctx` 可能包含异常对象，错误文本也可能拼入外部输入。对外提示宜从固定错误码映射生成。
+
+额外字段错误的路径可能含有任意键名。即使不返回字段值，也应限制路径长度和错误项数，未知键可以归并为固定占位符。批量错误中的数字索引则应保留为整数，便于定位原始元素。
+
+### 5.3 区分接收与处理完成
+
+校验预览成功可以返回 200。异步接收端若承诺先持久化再确认，则只有在事务提交后才返回 202，并在响应中区分 `queued` 和 `quarantined`。两种状态都不表示退款已经到账。
+
+存储暂时不可用时可以返回 503，并按双方约定提供重试提示。相同编号对应不同内容时可以返回 409，要求核对原始记录。客户端是否重试由投递协议决定，不能仅根据状态码推断行为。
+
+## 六、批量请求的索引与事务边界
+
+### 6.1 复现数组中的单项错误
+
+判别器应标注在列表元素上，因为每个元素可以有不同标签。外层列表负责限制条数，元素适配器负责选择模型。整批校验即使失败，也能从错误位置读取具体的数组下标。
+
+```python
+Batch = Annotated[list[Event], Field(min_length=1, max_length=100)]
+BATCH = TypeAdapter(Batch)
+rows = [sample | {"event_id": f"E{i}",
+                  "data": sample["data"] | {"refund_id": f"R{i}"}}
+        for i in range(50)]
+rows[48]["data"]["amount_cents"] = 0
+try:
+    BATCH.validate_python(rows)
+except ValidationError as exc:
+    errors = exc.errors()
+    assert len(errors) == 1
+    assert errors[0]["loc"] == (48, "payment.refunded", "data", "amount_cents")
+else:
+    raise AssertionError("zero amount accepted")
+```
+
+数组索引从零开始，因此下标 48 对应第 49 条。通过 FastAPI 请求体进入时，路径通常还会带有 `body` 前缀。若错误来自整个列表的长度限制，则可能没有元素索引，需要单独返回批次级错误。
+
+这组输入只用于结构测试。每条记录都引用同一订单，若把合法记录直接当成可执行退款，累计金额为 `49 × 300 = 14,700` 分，远高于假设的订单支付额 990 分。批量通过率不能代替余额校验。
+
+### 6.2 选择回执与提交粒度
+
+整批校验要求所有元素都通过后才返回模型列表，但不负责数据库回滚。若业务也要求整批生效，就需要在同一事务内检查余额、写入业务记录，并在任一操作失败时回滚。
+
+部分接收模式可以在确认容器合法后逐条调用适配器，以原始下标关联结果。若先过滤错误项再重新编号，下标将不再对应发送端数组，尤其在同一订单含多条退款时容易定位错误。
+
+| 处理方式 | 校验失败时的结果 | 持久化边界 | 重试依据 |
+| --- | --- | --- | --- |
+| 整批拒绝 | 返回全部可报告的错误位置 | 校验失败时不写入 | 修正后重新提交整批 |
+| 逐条接收 | 每项返回独立结果 | 每条独立提交 | 只重试暂时失败的项 |
+| 异步收件 | 返回批次编号与接收状态 | 先保存原文及处理进度 | 查询批次和事件状态 |
+
+假设一批有 50 条，结构错误 1 条，另外 49 条中有 3 条与历史记录完全重复，其余均成功入库。回执应能核对 `1 + 3 + 46 = 50`。重复项可返回原状态，但不能计为新增记录。
+
+### 6.3 限制解析前的资源消耗
+
+假设单批最多 100 条，请求体上限为 2 MiB。对紧凑编码的数组，两个方括号和 99 个逗号占 101 字节。若每项等长，每项最多可占 `⌊(2,097,152 − 101) / 100⌋ = 20,970` 字节。
+
+这个结果是等长假设下的预算，并非单项硬限制。实际对象长度不同，中文字符、转义符和缩进也会改变编码后的字节数。若需要单项限制，还应约束可变字符串和嵌套集合的规模。
+
+列表长度检查发生在请求内容到达解析层之后。入口应对实际接收的字节累计计数，不能只依赖 `Content-Length`。若接受压缩请求，还需限制解压后的大小，再交给 JSON 解码器。
+
+## 七、隔离记录的去重与安全重放
+
+### 7.1 保留可核对的接收记录
+
+已知事件和未知事件可以共用一张收件表，通过状态区分待处理和隔离。这样某条记录第一次到达时尚不受支持，升级后再次投递时仍会命中原键，不会分别在两张表中产生两份独立任务。
+
+以下 PostgreSQL 示例保留原文字节和分类结果。租户编号来自已认证的上下文，事件编号来自通过信封校验的请求。若一个租户接入多个独立编号来源，主键还需增加来源标识。
 
 ```sql
-CREATE TABLE event_quarantine (
-  id BIGINT PRIMARY KEY AUTO_INCREMENT,
-  tenant_id VARCHAR(32) NOT NULL,
-  event_id VARCHAR(64) NOT NULL,
-  event_type VARCHAR(64) NOT NULL,
-  raw_payload JSON NOT NULL,
-  retry_count TINYINT NOT NULL DEFAULT 0,
-  created_at DATETIME NOT NULL,
-  UNIQUE KEY uk_tenant_event (tenant_id, event_id),
-  KEY idx_created (created_at)
-) ENGINE=InnoDB;
+CREATE TABLE event_inbox (
+    tenant_id varchar(64) NOT NULL,
+    event_id varchar(64) NOT NULL,
+    event_type varchar(64) NOT NULL,
+    schema_version integer NOT NULL CHECK (schema_version > 0),
+    raw_body bytea NOT NULL,
+    state text NOT NULL CHECK (state IN
+        ('quarantined', 'queued', 'running', 'done', 'failed')),
+    reason text,
+    attempts integer NOT NULL DEFAULT 0,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, event_id)
+);
+CREATE INDEX inbox_replay ON event_inbox
+    (schema_version, event_type, received_at)
+    WHERE state = 'quarantined';
 ```
 
-这张表用 `(tenant_id, event_id)` 唯一索引挡住上游重复推送，用 `created_at` 索引支撑每天定点清理，既不会因为脏数据把主业务库拖慢，又能保证每一条未知事件都可追溯重放。
+示例表的 `integer` 有正数上界，而 Python 整数的范围更大。公共版本字段因此限制在 `2_147_483_647` 以内，避免超出存储范围的未知版本在提交阶段才失败。
 
-## 八、六个高频坑与上线前检查清单
+原始字节与解析后的 JSON 有不同用途。前者可以保留空格、键顺序和数值写法，后者适合按字段检索。若回放需要核对签名，还需按协议保留必要的签名元数据和首次验证结果，不能仅靠业务字段还原原文。
 
-### 8.1 六个高频踩坑复盘
+### 7.2 处理冲突与重复投递
 
-回顾从故障到全量上线的两个月，团队在 Pydantic 多态校验上踩过的坑高度集中，下面表里列出六个最容易复发的典型问题，每条都给出实测表现与修复动作：
+假设发送方保证重试时正文逐字节一致。插入遇到主键冲突时，接收端可以读取已有正文进行比较。相同则返回原记录状态，不同则报告编号冲突，不覆盖首次保存的内容。
 
-| 坑点 | 典型症状 | 根因 | 修复动作 |
-| --- | --- | --- | --- |
-| 用普通 Union 代替判别联合 | 脏数据被错误分支接收 | 靠字段重叠打分，顺序决定行为 | 改为 `Field(discriminator=...)` + `Literal` |
-| 判别字段设为可选 | 缺 tag 时退回默认分支 | 给判别字段写了 `= None` 默认值 | 判别字段必须无默认值且不可空 |
-| 所有环境统一 `extra="forbid"` | 上游加字段导致大面积 422 | 内外接口未分层治理 | 外部网关降级告警，内部强校验 |
-| 忽略 `TypeAdapter` 复用 | 每次请求重复构建校验器 | 函数内现拼 `TypeAdapter` | 模块级初始化单例，热路径复用 |
-| 422 响应直接 `jsonable_encoder(exc.errors())` | 报错带 `ValueError` 对象报 500 | Pydantic v2 错误 `ctx` 不可直接序列化 | 白名单裁剪 `loc/msg/type` 字段 |
-| 未知事件全部转 422 | 新老版本交界期上游重试风暴 | 未区分协议错误与版本不兼容 | 隔离表兜底 + 告警 + 升级重放 |
+若重试允许改变空白、键顺序或投递时间，需要先定义哪些字段参与业务等价比较。直接比较字节会把格式变化判成冲突，而只比较订单号又可能遗漏金额变化。等价规则应当与签名校验分开。
 
-### 8.2 上线前检查清单
+唯一键只能防止同一事件重复插入。两个不同编号仍可能引用同一退款单，因此业务表还需约束退款单号。余额检查和扣减也要在同一事务中执行，避免并发退款分别读到相同的可退余额。
 
-每次新增或修改多态事件模型，合入前都要过一遍下面六项核验，缺一项都不发版：
+以剩余可退金额 690 分为例，两笔并发申请各退 400 分，单独比较都能通过，合计却超出 110 分。可以用带余额下界条件的原子更新，检查受影响行数，再决定是否提交对应退款记录。
 
-| 检查项 | 核验命令或动作 | 通过标准 |
-| --- | --- | --- |
-| 判别字段唯一性 | 启动时执行加载 `EVENT_ADAPTER` | 无 `PydanticUserError` 重复 tag 报错 |
-| 判别分支全覆盖 | 跑 `pytest tests/events/` 契约用例 | 所有已知 tag 既有通过例也有缺字段反例 |
-| OpenAPI 契约未破坏 | CI 比对 `/openapi.json` 快照 | 无字段删除、类型变更或 tag 改名 |
-| 严格模式边界确认 | 核对 `extra` 配置与商户白名单 | 外部流量不会因未知字段直接 422 |
-| 未知类型兜底演练 | 构造假 tag 请求走预发环境 | 按预期进隔离表且指标计数递增 |
-| 大载荷与批次压测 | 50 条混合合法/非法事件批量请求 | P99 < 10ms，错误索引定位准确 |
+### 7.3 按版本恢复隔离事件
 
-多态请求体的核心不是把 `Union` 写得多花哨，而是让协议里的每种形状都有确定身份、明确边界与可控的演进退路。只要坚持显式判别、默认严格、未知隔离这三条底线，再复杂的回调网关也能长期保持清晰和稳定。
+新增模型后，可按版本和标签筛选隔离记录，并用新适配器重新验证原文。通过后以条件更新把状态从 `quarantined` 改为 `queued`，只有实际更新成功的任务才取得本次转换资格。
+
+若新模型仍拒绝原文，应记录具体原因和校验器版本。对缺少必填字段的记录，重复运行相同校验器不会改变结果；对存储超时等暂时性错误，则可采用有限次数的退避重试。
+
+工作进程领取任务后可能在提交结果前中断。若使用 `running` 状态，需要附加租约到期时间和领取标识，恢复任务时核对标识，避免过期工作进程覆盖新结果。示例表未包含这些调度字段。
+
+业务更新与完成标记若位于同一数据库，可以放入同一事务。涉及外部支付接口时，本地回滚无法撤销已发送的请求，需要使用外部接口支持的幂等键，并在结果不明时查询交易状态。
+
+## 八、用契约测试衡量兼容成本
+
+### 8.1 设计可比较的校验实验
+
+比较普通联合与判别联合时，应保持模型字段、标签字面量和额外字段策略一致。可以分别构建 `TypeAdapter(Variants)` 与 `EVENT`，仅改变选择分支的方式，避免把不同的校验规则误当成性能差异。
+
+测试集可按支付、退款、取消、未知标签和非法金额五类组织。每类生成相同数量的记录，先断言合法记录对应的模型和非法记录的拒绝结果，再分别计时。普通联合与判别联合的错误列表不必完全相同。
+
+对已解码字典使用 `validate_python`，对同一批预先编码的字节使用 `validate_json`。适配器构建与样本生成放在计时区间之外。若要评估兼容入口，还要单独计入信封检查和分类成本。
+
+例如每类准备 200 条记录，共计 1,000 条。若采用最近秩法计算第九十九百分位，将单次耗时升序排列后取第 990 个值。若每次计时覆盖整批，所得分位数描述的是批次延迟，不能直接换算成单项分位数。
+
+### 8.2 区分请求与事件指标
+
+请求级指标用于观察传输和容器错误，事件级指标用于观察各分支的校验结果。无法解码的请求没有可靠的元素数量，应只记请求失败，不应按最大批量猜测失败事件数。
+
+假设四个可解析批次各有 50 条，其中一个批次含两条非法记录。按受影响请求计算是 `1 / 4 = 25%`，按非法事件计算是 `2 / 200 = 1%`。若实行整批拒绝，实际未接收的事件则有 50 条。
+
+监控标签可以使用受控的 `ready`、`unknown_type`、`unknown_version` 和 `invalid`。未经登记的原始标签不直接进入时间序列，避免任意字符串持续增加指标基数。详细样本仅在受权限控制的记录中查询。
+
+隔离量还要结合最早未处理记录的等待时间判断。假设每小时新增 120 条、成功转出 90 条，按固定速率计算，一天净增 720 条。若每条原文为 2 KiB，仅正文就增加约 1.41 MiB，尚未计入索引和存储开销。
+
+### 8.3 核对升级前后的行为
+
+对同一份 `payment.disputed` 原文，旧端应识别为未知类型并保留记录，新端应按新增模型检查业务字段。若新模型发现缺少争议单号，预期结果是明确报告字段缺失，而非仅凭标签已登记就直接执行。
+
+回归测试还应覆盖旧版合法请求、错误金额、缺失标签和重复编号。比较新旧校验器时只运行解析与分类，不重复触发交易。差异应能对应到一项明确的协议变化，例如新增标签或收紧金额上界。
+
+判断向前兼容是否成立，关键在于旧端确认接收后能否交代记录的去向。已知事件有明确的模型和处理结果，未知事件有原文与恢复路径，无效请求有可定位的错误。三类结果分开后，接收成功才不会被误读为交易成功。
