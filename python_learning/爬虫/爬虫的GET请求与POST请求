@@ -76,7 +76,7 @@ user-agent
 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36
 ```
 
-这里的信息表示的是用户使用什么设备发送本次请求, 那么我们可以通过添加请求头信息的方式处理这次反爬
+这里的信息表示的是用户,使用什么设备发送本次请求, 那么我们可以通过添加请求头信息的方式处理这次反爬
 
 ```python
 import requests
